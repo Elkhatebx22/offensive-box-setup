@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  verify-hyprland.sh  (Hyprland add-on)
+#  Verification for Hyprland/DMS prepared beside the GNOME workstation base.
+#  GNOME base checks live in 99-verify.sh.
+#
+#  Usage: sudo ./scripts/fedora/verify-hyprland.sh [--dry-run]
+# =============================================================================
+set -euo pipefail
+
+# shellcheck disable=SC2034  # read by sourced lib helpers
+EDITION="hyprland"
+# shellcheck disable=SC2034  # read by sourced lib helpers
+SCRIPT_NAME="verify-hyprland"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+# shellcheck disable=SC2034  # read by sourced lib helpers
+DRY_RUN=0
+
+usage() {
+    cat <<EOF
+Usage: sudo ./scripts/fedora/${0##*/} [--dry-run]
+EOF
+}
+
+# shellcheck disable=SC2034  # DRY_RUN is read by sourced lib helpers
+for a in "$@"; do
+    case $a in
+        --dry-run) DRY_RUN=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $a" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+# shellcheck source=../../lib/fedora/common.sh
+source "$SCRIPT_DIR/../../lib/fedora/common.sh"
+
+hypr_wallpaper_configured() {
+    local home=$1
+    local session_file="$home/.local/state/dms/session.json"
+    local wallpaper="$home/.config/hypr/background.jpg"
+    [[ -f $session_file && -f $wallpaper ]] || return 1
+    python3 - "$session_file" "$wallpaper" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        data = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict) or data.get("wallpaperPath") != sys.argv[2]:
+    sys.exit(1)
+if data.get("perMonitorWallpaper"):
+    sys.exit(1)
+if data.get("perModeWallpaper") and (
+    data.get("wallpaperPathLight") != sys.argv[2]
+    or data.get("wallpaperPathDark") != sys.argv[2]
+):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+main() {
+    # shellcheck disable=SC2034  # read by init_logging in lib/fedora/common.sh
+    NO_SETUP_LOCK=1
+    verify_init
+    stage_init "Hyprland/DMS add-on verification"
+    detect_target_user
+    local target_home="$TARGET_HOME"
+
+    step "System / GNOME base"
+    check "Fedora 45"                    bash -c 'grep -qE "^VERSION_ID=\"?45\"?$" /etc/os-release'
+    soft_check "GNOME Shell installed (base workstation)" rpm -q gnome-shell
+    soft_check "RPM Fusion nonfree enabled (GNOME base)" \
+        repo_enabled rpmfusion-nonfree
+    info "  GPU: $(gpu_summary)"
+
+    step "COPR repositories"
+    check "COPR lionheartp/Hyprland"        copr_enabled lionheartp/Hyprland
+    check "COPR duxlabs/dms-git"            copr_enabled duxlabs/dms-git
+    check "COPR duxlabs/dux-repo"           copr_enabled duxlabs/dux-repo
+
+    step "Hyprland / DMS desktop stack"
+    check "hyprland installed"              rpm -q hyprland
+    check "hyprland-uwsm session"           test -f /usr/share/wayland-sessions/hyprland-uwsm.desktop
+    check "dms installed"                   rpm -q dms
+    check "quickshell-git installed"        rpm -q quickshell-git
+    check "dux-greeter installed"           rpm -q dux-greeter
+    check "kitty installed"                 rpm -q kitty
+    soft_check "uwsm installed"             rpm -q uwsm
+    soft_check "xdg-desktop-portal-hyprland installed" rpm -q xdg-desktop-portal-hyprland
+
+    step "Login managers"
+    local dm_link
+    dm_link=$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || true)
+    info "  display-manager.service -> ${dm_link:-none}"
+    check "greetd installed"                rpm -q greetd
+    check "sddm installed (fallback)"       rpm -q sddm
+    soft_check "greetd config uses dms-greeter" bash -c 'grep -q dms-greeter /etc/greetd/config.toml 2>/dev/null'
+    soft_check "SDDM Wayland config"        test -f /etc/sddm.conf.d/10-wayland.conf
+    if [[ $dm_link == */greetd.service ]]; then
+        check "greetd active (current display manager)" systemctl is-active greetd
+    elif [[ $dm_link == */sddm.service ]]; then
+        check "sddm active (current display manager)" systemctl is-active sddm
+    else
+        soft_check "display-manager.service linked" test -L /etc/systemd/system/display-manager.service
+    fi
+
+    step "User services (dms / dsearch)"
+    check "dms.service enabled via hyprland-session.target" \
+        test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/dms.service"
+    check "dms.service not enabled via graphical-session.target (GNOME-safe)" \
+        test ! -e "$target_home/.config/systemd/user/graphical-session.target.wants/dms.service"
+    check "UWSM bridge: wayland-wm@hyprland.desktop.service wants hyprland-session.target" \
+        bash -c "grep -qs '^Wants=hyprland-session.target' '$target_home/.config/systemd/user/wayland-wm@hyprland.desktop.service.d/10-hyprland-session.conf'"
+    check "dsearch.service enabled via default.target" \
+        test -L "$target_home/.config/systemd/user/default.target.wants/dsearch.service"
+
+    step "Dotfiles / wallpaper (optional)"
+    soft_check "Hyprland dotfiles installed (background.jpg)" \
+        test -f "$target_home/.config/hypr/background.jpg"
+    soft_check "DMS Hyprland wallpaper configured" \
+        hypr_wallpaper_configured "$target_home"
+
+    step "User groups (add-on)"
+    check "user ${TARGET_USER} in input"    user_in_group "$TARGET_USER" input
+    check "user ${TARGET_USER} in greeter"  user_in_group "$TARGET_USER" greeter
+    soft_check "user ${TARGET_USER} in libvirt (GNOME base)" \
+        user_in_group "$TARGET_USER" libvirt
+
+    step "GPU driver (optional)"
+    if nvidia_module_loaded; then
+        if nvidia_smi_works; then
+            ok "NVIDIA proprietary driver loaded and nvidia-smi works"
+            PASS=$((PASS + 1))
+        else
+            err "nvidia module loaded but nvidia-smi failed"
+            FAIL=$((FAIL + 1))
+        fi
+    else
+        info "  Proprietary nvidia module not loaded (normal for nouveau/NVK or non-NVIDIA GPUs)."
+    fi
+
+    echo
+    banner "RESULT: PASS=${PASS}  FAIL=${FAIL}  WARN=${WARN_N}"
+    info "Log: $CURRENT_LOG"
+    info "GNOME base checks: sudo $SCRIPTS_DIR/99-verify.sh"
+    if (( FAIL == 0 )); then
+        ok "Hyprland/DMS add-on checks out. GNOME remains available at the login screen."
+    else
+        err "${FAIL} check(s) failed — see the lines marked ✗ above."
+        exit 1
+    fi
+}
+
+main "$@"

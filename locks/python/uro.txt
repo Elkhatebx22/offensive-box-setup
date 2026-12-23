@@ -1,0 +1,2 @@
+uro==1.0.2 \
+    --hash=sha256:f94e23f89c14265de5e868f116f07c0c9b510fa191a6e0084fbcfa8c3f431c64

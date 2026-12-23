@@ -1,0 +1,10 @@
+# Runtime logs written by the setup scripts
+log/
+logs/
+# Local private configuration and runtime artifacts
+.env
+__pycache__/
+*.pyc
+router/*.log
+router/*.lock
+router/ip_history.txt

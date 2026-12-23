@@ -1,0 +1,137 @@
+# ~/.zshrc — zsh with fish-like autosuggestions and modern CLI wiring
+# Managed in offensive-box-setup: dotfiles/zshrc
+
+# ---- PATH (mirrors ~/.bashrc) ----
+typeset -U path          # de-duplicate PATH entries
+path=(~/.opencode/bin ~/.local/bin ~/bin $path ~/.spicetify)
+export PATH
+
+# ---- Default terminal for CLI tools that honor $TERMINAL ----
+export TERMINAL=kitty
+
+# ---- Kitty: enable bidi layout for Arabic/Hebrew (kitty 1.0/nightly) ----
+# ECMA-48 Bi-Directional Support Mode (CSI 8 h) + VTE-style automatic
+# paragraph direction (CSI ? 2501 h). Older kitty/other terminals ignore these.
+# Re-emitted before each prompt so `reset` or full-screen apps cannot leave the
+# main screen without bidi layout.
+if [[ $TERM == xterm-kitty* || -n ${KITTY_WINDOW_ID:-} ]]; then
+    _kitty_bidi_mode() { print -rn -- $'\e[8h\e[?2501h'; }
+    (( ${precmd_functions[(Ie)_kitty_bidi_mode]} )) || precmd_functions+=(_kitty_bidi_mode)
+fi
+
+# ---- Shell options ----
+setopt AUTO_CD              # typing a directory name cds into it
+setopt AUTO_MENU            # show completion menu on first Tab
+setopt COMPLETE_IN_WORD     # complete inside a word, not only at the end
+setopt ALWAYS_TO_END        # move cursor to the end after completion
+setopt INTERACTIVE_COMMENTS # allow # comments in interactive shell
+setopt AUTO_PUSHD PUSHD_IGNORE_DUPS  # cd pushes onto the directory stack
+setopt EXTENDED_HISTORY     # record timestamps in history
+
+# ---- History (fuel for autosuggestions) ----
+HISTFILE="$HOME/.zsh_history"
+HISTSIZE=50000
+SAVEHIST=50000
+setopt HIST_IGNORE_ALL_DUPS HIST_REDUCE_BLANKS HIST_IGNORE_SPACE
+setopt HIST_VERIFY       # show expanded !! / !$ before running
+setopt SHARE_HISTORY     # implies INC_APPEND_HISTORY; shares across tabs
+
+# ---- History navigation: Up/Down search by typed prefix ----
+bindkey '^[[A' history-search-backward
+bindkey '^[[B' history-search-forward
+# Fallback for terminals that send application-mode arrows (terminfo kcuu1/kcud1)
+zmodload zsh/terminfo 2>/dev/null
+[[ -n ${terminfo[kcuu1]:-} ]] && bindkey "$terminfo[kcuu1]" history-search-backward
+[[ -n ${terminfo[kcud1]:-} ]] && bindkey "$terminfo[kcud1]" history-search-forward
+# Delete key (xterm/kitty sends CSI 3~ = terminfo kdch1) deletes char forward
+bindkey -M emacs '^[[3~' delete-char
+bindkey -M viins '^[[3~' delete-char
+[[ -n ${terminfo[kdch1]:-} ]] && bindkey -M emacs "$terminfo[kdch1]" delete-char
+[[ -n ${terminfo[kdch1]:-} ]] && bindkey -M viins "$terminfo[kdch1]" delete-char
+# Home/End/PageUp/PageDown and Ctrl+Left/Right (normal + application sequences)
+bindkey -M emacs '^[[H' beginning-of-line
+bindkey -M emacs '^[OH' beginning-of-line
+bindkey -M emacs '^[[F' end-of-line
+bindkey -M emacs '^[OF' end-of-line
+bindkey -M viins '^[[H' beginning-of-line
+bindkey -M viins '^[OH' beginning-of-line
+bindkey -M viins '^[[F' end-of-line
+bindkey -M viins '^[OF' end-of-line
+[[ -n ${terminfo[khome]:-} ]] && bindkey -M emacs "$terminfo[khome]" beginning-of-line
+[[ -n ${terminfo[kend]:-} ]] && bindkey -M emacs "$terminfo[kend]" end-of-line
+bindkey -M emacs '^[[5~' up-line-or-history
+bindkey -M emacs '^[[6~' down-line-or-history
+bindkey -M viins '^[[5~' up-line-or-history
+bindkey -M viins '^[[6~' down-line-or-history
+bindkey -M emacs '^[[1;5D' backward-word
+bindkey -M emacs '^[[1;5C' forward-word
+bindkey -M viins '^[[1;5D' backward-word
+bindkey -M viins '^[[1;5C' forward-word
+
+# ---- Completion ----
+ZSH_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+[[ -d $ZSH_CACHE_DIR ]] || mkdir -p "$ZSH_CACHE_DIR"
+autoload -Uz compinit && compinit -d "$ZSH_CACHE_DIR/zcompdump"
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}'
+zstyle ':completion:*' group-name ''
+zstyle ':completion:*:descriptions' format '%F{yellow}%d%f'
+zstyle ':completion:*' list-colors "${(s.:.)LS_COLORS}"
+zstyle ':completion:*' use-cache on
+zstyle ':completion:*' cache-path "$ZSH_CACHE_DIR"
+
+# ---- Prompt (with git branch/status via vcs_info) ----
+autoload -Uz colors && colors
+autoload -Uz vcs_info
+setopt PROMPT_SUBST
+zstyle ':vcs_info:git:*' check-for-changes true
+zstyle ':vcs_info:git:*' stagedstr '%F{yellow}+%f'
+zstyle ':vcs_info:git:*' unstagedstr '%F{red}*%f'
+zstyle ':vcs_info:git:*' formats ' %F{cyan}git:%b%f%u%c'
+zstyle ':vcs_info:git:*' actionformats ' %F{cyan}git:%b|%a%f%u%c'
+(( ${precmd_functions[(Ie)vcs_info]} )) || precmd_functions+=(vcs_info)
+PROMPT='%F{green}%n@%m%f:%F{blue}%~%f${vcs_info_msg_0_}%# '
+
+# ---- Router helper (offensive-box-setup) ----
+# Override with ROUTER_HELPER=/path/to/WE_HG8145V5.py if the repo moves.
+alias router="${ROUTER_HELPER:-${HOME}/Projects/offensive-box-setup/router/WE_HG8145V5.py}"
+alias rotate-ip="${ROUTER_HELPER:-${HOME}/Projects/offensive-box-setup/router/WE_HG8145V5.py}"
+
+# ---- Aliases (modern CLI tools) ----
+if command -v eza >/dev/null 2>&1; then
+    alias ls='eza --icons --group-directories-first'
+    alias ll='eza -lh --icons --group-directories-first'
+    alias la='eza -lah --icons --group-directories-first'
+    alias lt='eza --tree --level=2 --icons --group-directories-first'
+fi
+if command -v bat >/dev/null 2>&1; then
+    alias cat='bat -pp'
+fi
+
+# ---- zsh-autosuggestions ----
+# Gray inline suggestion as you type; accept with Right arrow or End.
+ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=8'
+ZSH_AUTOSUGGEST_STRATEGY=(history)
+
+if [[ -r /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]]; then
+    source /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh
+fi
+
+# ---- fzf key bindings (Ctrl+R history, Ctrl+T files, Alt+C cd) ----
+if command -v fzf >/dev/null 2>&1; then
+    export FZF_DEFAULT_OPTS="${FZF_DEFAULT_OPTS:+$FZF_DEFAULT_OPTS }--height=40% --layout=reverse --border=rounded --color=bg:#141218,bg+:#2b2830,fg:#e6e0e9,fg+:#ffffff,hl:#7C93AB,hl+:#9db4cc,info:#8A93A3,prompt:#d0bcff,pointer:#d0bcff,marker:#d0bcff,spinner:#8A93A3,header:#8A93A3"
+    if command -v bat >/dev/null 2>&1; then
+        export FZF_CTRL_T_OPTS="--preview 'bat --style=numbers --color=always --line-range 1:100 {}'"
+    fi
+    eval "$(fzf --zsh)"
+fi
+
+# ---- zoxide (z / zi smart cd) ----
+if command -v zoxide >/dev/null 2>&1; then
+    eval "$(zoxide init zsh)"
+fi
+
+# ---- zsh-syntax-highlighting (must be sourced last) ----
+if [[ -r /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh ]]; then
+    source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
+fi

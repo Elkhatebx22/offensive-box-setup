@@ -1,0 +1,865 @@
+#!/usr/bin/env bash
+# harden-ssh.sh - full SSH/Tailscale/system hardening for Fedora.
+#
+# Idempotent remediation for the security audit findings:
+#   - SSH/Tailscale access: Tailscale SSH (recommended) or key-only OpenSSH
+#   - Firewall: ssh allowed only on tailscale0, optional LAN high-port tightening
+#   - sysctl hardening (kptr_restrict etc.)
+#   - Patches + automatic DNF5 security updates
+#   - Verification summary, root-only checks, ACL instructions
+#
+# Run: sudo ./scripts/harden-ssh.sh full --mode tailscale-ssh   (recommended)
+#      sudo ./scripts/harden-ssh.sh full --mode openssh        (after adding a phone key)
+#      ./scripts/harden-ssh.sh status                           (read-only; best with sudo)
+#      sudo ./scripts/harden-ssh.sh --user NAME full ...        (when run as root directly)
+set -euo pipefail
+
+USER_NAME=""
+USER_HOME=""
+USER_GROUP=""
+AUTH_KEYS=""
+TAILNET_HOST=""
+SSHD_DROPIN="/etc/ssh/sshd_config.d/99-hardening.conf"
+SSHD_BIN="/usr/sbin/sshd"
+SYSCTL_FILE="/etc/sysctl.d/99-hardening.conf"
+AUTO_CONF_DIR="/etc/dnf/automatic.conf.d"
+AUTO_CONF="${AUTO_CONF_DIR}/99-security.conf"
+
+COMMAND=""
+SSH_MODE="tailscale-ssh"
+CLOSE_LAN_PORTS=false
+SKIP_PATCH=false
+DO_REBOOT=false
+DRY_RUN=false
+SAW_OPTION=false
+
+LAN_ZONE=""
+LAN_IF=""
+RUN_INIT=""
+RUN_TS=""
+BACKUP_DIR=""
+LOG_FILE=""
+REBOOT_NEEDED=0
+REBOOT_REASON=""
+
+usage() {
+  cat <<'EOF'
+Usage: sudo ./scripts/harden-ssh.sh <command> [options]
+
+Commands:
+  full               Apply full remediation (firewall, sysctl, SSH/Tailscale,
+                     patches + automatic security updates, verification).
+  openssh            Only harden OpenSSH (key-only, no root, AllowUsers <user>).
+                     Requires a valid public key in ~<user>/.ssh/authorized_keys.
+  tailscale-ssh      Only enable Tailscale SSH (tailscale set --ssh).
+  disable-openssh    Disable/stop OpenSSH sshd after Tailscale SSH is verified.
+  status             Read-only audit summary (works without root; best with sudo).
+
+Options:
+  --user NAME                    Target local user for the SSH key/home and
+                                 AllowUsers (default: SUDO_USER when run via
+                                 sudo, else the current user; required when run
+                                 as root directly).
+  --mode tailscale-ssh|openssh   SSH access path for `full` (default: tailscale-ssh).
+  --close-lan-ports              Remove the detected LAN zone's broad
+                                 1025-65535 tcp/udp allowance. May break LAN
+                                 features/local dev servers.
+  --skip-patch                   Do not run dnf upgrade or configure automatic
+                                 security updates.
+  --reboot                       Reboot automatically after a successful run if
+                                 a newer kernel is installed.
+  --dry-run                      Print the plan; change nothing.
+  -h, --help                     Show this help.
+
+Recommended flow:
+  sudo ./scripts/harden-ssh.sh full --mode tailscale-ssh
+  # add the ssh ACL rule in Tailscale admin console, test from phone:
+  #   ssh <user>@<tailnet-host>
+  sudo ./scripts/harden-ssh.sh disable-openssh
+
+OpenSSH alternative:
+  # on phone (Termux): ssh-keygen -t ed25519 -a 100
+  #                    ssh-copy-id -i ~/.ssh/id_ed25519.pub <user>@<tailnet-host>
+  sudo ./scripts/harden-ssh.sh full --mode openssh
+EOF
+}
+
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'WARN: %s\n' "$*" >&2; }
+info() { printf '==> %s\n' "$*"; }
+
+validate_user() {
+  local name="$1" home group
+  [[ -n "$name" ]] || die "empty username"
+  [[ "$name" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "invalid username: ${name}"
+  getent passwd "$name" >/dev/null 2>&1 || die "unknown user: ${name}"
+  home="$(getent passwd "$name" | cut -d: -f6)"
+  [[ -n "$home" ]] || die "cannot resolve home directory for ${name}"
+  [[ -d "$home" ]] || die "home directory does not exist for ${name}: ${home}"
+  group="$(id -gn "$name" 2>/dev/null || true)"
+  [[ -n "$group" ]] || die "cannot resolve primary group for ${name}"
+  USER_NAME="$name"
+  USER_HOME="$home"
+  USER_GROUP="$group"
+  AUTH_KEYS="${USER_HOME}/.ssh/authorized_keys"
+}
+
+tailnet_host() {
+  local dns=""
+  if command -v tailscale >/dev/null 2>&1; then
+    dns="$(tailscale status --json 2>/dev/null | python3 -c 'import json, sys; data = json.load(sys.stdin); print(str((data.get("Self") or {}).get("DNSName") or "").rstrip("."))' 2>/dev/null || true)"
+  fi
+  if [[ -z "$dns" ]]; then
+    dns="$(hostname -f 2>/dev/null || hostname 2>/dev/null || true)"
+  fi
+  if [[ -z "$dns" ]]; then
+    dns="localhost"
+  fi
+  printf '%s' "$dns"
+}
+
+resolve_target() {
+  if [[ -z "$USER_NAME" ]]; then
+    if [[ ${EUID} -eq 0 ]]; then
+      if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+        USER_NAME="$SUDO_USER"
+      else
+        die "running as root directly; specify the target user with --user NAME"
+      fi
+    else
+      USER_NAME="$(id -un)"
+    fi
+  fi
+  validate_user "$USER_NAME"
+  TAILNET_HOST="$(tailnet_host)"
+  [[ -n "$TAILNET_HOST" ]] || TAILNET_HOST="$(hostname 2>/dev/null || echo localhost)"
+}
+
+detect_lan_interface() {
+  local iface=""
+  iface="$(ip -o route show default 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "dev") { print $(i + 1); exit }}' || true)"
+  if [[ -z "$iface" ]]; then
+    iface="$(ip -o -4 addr show scope global 2>/dev/null | awk '$2 != "lo" && $2 != "tailscale0" { sub(/@.*/, "", $2); print $2; exit }' || true)"
+  fi
+  if [[ -z "$iface" ]]; then
+    iface="$(ip -o link show up 2>/dev/null | awk -F': ' '$2 != "lo" && $2 !~ /^tailscale/ { sub(/@.*/, "", $2); print $2; exit }' || true)"
+  fi
+  printf '%s' "$iface"
+}
+
+detect_lan_zone() {
+  local iface="$1" zone=""
+  if [[ -n "$iface" ]]; then
+    zone="$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)"
+  fi
+  if [[ "$zone" == "no zone" ]]; then
+    zone=""
+  fi
+  if [[ -z "$zone" ]]; then
+    zone="$(firewall-cmd --get-default-zone 2>/dev/null || true)"
+  fi
+  printf '%s' "$zone"
+}
+
+ensure_lan_context() {
+  if [[ -z "$LAN_IF" ]]; then
+    LAN_IF="$(detect_lan_interface)"
+  fi
+  if [[ -z "$LAN_IF" ]]; then
+    warn "could not detect a non-tailnet LAN interface; refusing to guess"
+    return 1
+  fi
+  if [[ -z "$LAN_ZONE" ]]; then
+    LAN_ZONE="$(detect_lan_zone "$LAN_IF")"
+  fi
+  if [[ "$LAN_ZONE" == "tailscale" ]]; then
+    warn "detected LAN interface ${LAN_IF} is in the tailscale zone; refusing to treat it as LAN"
+    return 1
+  fi
+  if [[ -z "$LAN_ZONE" ]]; then
+    warn "could not detect firewall zone for ${LAN_IF}; refusing to guess"
+    return 1
+  fi
+  return 0
+}
+
+init_run() {
+  [[ -z "$RUN_INIT" ]] || return 0
+  RUN_INIT=1
+  RUN_TS="$(date +%Y%m%d-%H%M%S)"
+  BACKUP_DIR="/var/backups/system-hardening/${RUN_TS}"
+  install -d -m 700 "$BACKUP_DIR"
+  LOG_FILE="/var/log/system-hardening.log"
+  exec > >(tee -a "$LOG_FILE") 2>&1
+  info "System hardening · $(hostname) · ${RUN_TS}"
+}
+
+require_root() {
+  [[ ${EUID} -eq 0 ]] || die "run with sudo: sudo $0 ${COMMAND:-<command>}"
+  if ! $DRY_RUN; then
+    init_run
+  fi
+}
+
+backup_path() {
+  local path="$1" rel
+  [[ -e "$path" ]] || return 0
+  rel="${path#/}"
+  install -d -m 700 "${BACKUP_DIR}/$(dirname "$rel")" || return 1
+  cp -a "$path" "${BACKUP_DIR}/${rel}" || return 1
+  info "Backed up ${path} -> ${BACKUP_DIR}/${rel}"
+}
+
+write_root_file_atomic() {
+  # write_root_file_atomic <dest> <mode> — write stdin to a temp file beside
+  # dest, set root ownership/mode, and rename over dest without following a
+  # symlink at the final path.
+  local dest="$1" mode="$2" dir base tmp
+  dir="$(dirname -- "$dest")"
+  base="$(basename -- "$dest")"
+  [[ ! -L "$dest" ]] || { warn "refusing symlinked destination: $dest"; return 1; }
+  [[ ! -e "$dest" || -f "$dest" ]] || { warn "refusing non-regular destination: $dest"; return 1; }
+  [[ -d "$dir" && ! -L "$dir" ]] || { warn "refusing missing or symlinked directory: $dir"; return 1; }
+  tmp="$(mktemp "${dir}/.${base}.XXXXXX")" || { warn "failed to create temporary file in ${dir}"; return 1; }
+  if ! cat > "$tmp"; then
+    rm -f -- "$tmp"
+    warn "failed to write temporary file for ${dest}"
+    return 1
+  fi
+  if ! chmod "$mode" "$tmp" || ! chown root:root "$tmp"; then
+    rm -f -- "$tmp"
+    warn "failed to set ownership/mode on temporary file for ${dest}"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    warn "failed to replace ${dest}"
+    return 1
+  fi
+  return 0
+}
+
+sshd_effective() {
+  "$SSHD_BIN" -T 2>/dev/null | grep -E '^(port|listenaddress|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|pubkeyauthentication|permitemptypasswords|gssapiauthentication|allowusers|allowgroups|maxauthtries) ' || true
+}
+
+verify_effective() {
+  local effective="$1" expected
+  for expected in \
+    "passwordauthentication no" \
+    "kbdinteractiveauthentication no" \
+    "permitrootlogin no" \
+    "permitemptypasswords no" \
+    "pubkeyauthentication yes" \
+    "gssapiauthentication no" \
+    "maxauthtries 3" \
+    "allowusers ${USER_NAME}"; do
+    if ! grep -qixF "$expected" <<< "$effective"; then
+      printf 'Effective config mismatch, wanted: %s\n' "$expected" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+ts_ssh_enabled() {
+  tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); raise SystemExit(0 if d.get("RunSSH") is True else 1)' 2>/dev/null
+}
+
+valid_authorized_key() {
+  [[ -s "$AUTH_KEYS" ]] && grep -Eq '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-(ssh-ed25519|ecdsa-sha2-))[[:space:]]' "$AUTH_KEYS"
+}
+
+require_authorized_key() {
+  if ! valid_authorized_key; then
+    warn "no valid public key in ${AUTH_KEYS}."
+    warn "On the phone (Termux): ssh-keygen -t ed25519 -a 100 && ssh-copy-id -i ~/.ssh/id_ed25519.pub ${USER_NAME}@${TAILNET_HOST}"
+    warn "Or generate/import a key in Termius/Blink and paste its .pub line into ${AUTH_KEYS} (mode 600), then rerun."
+    return 1
+  fi
+  return 0
+}
+
+detect_reboot_needed() {
+  local running latest
+  running="$(uname -r)"
+  latest="$(rpm -q kernel-core --qf '%{VERSION}-%{RELEASE}.%{ARCH}\n' 2>/dev/null | sort -V | tail -n1 || true)"
+  if [[ -n "$latest" && "$latest" != "$running" ]]; then
+    REBOOT_NEEDED=1
+    REBOOT_REASON="running kernel ${running}, newest installed ${latest}"
+  else
+    REBOOT_NEEDED=0
+    REBOOT_REASON=""
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Steps
+# ---------------------------------------------------------------------------
+
+step_base_services() {
+  local failed=0 unit
+  for unit in firewalld auditd tailscaled; do
+    if ! systemctl is-enabled --quiet "$unit"; then
+      systemctl enable "$unit" || failed=1
+    fi
+    if ! systemctl is-active --quiet "$unit"; then
+      systemctl start "$unit" || failed=1
+    fi
+  done
+  (( failed == 0 )) || { warn "one or more base services failed to start/enable"; return 1; }
+  info "Base services active/enabled: firewalld, auditd, tailscaled."
+  return 0
+}
+
+step_firewall() {
+  command -v firewall-cmd >/dev/null 2>&1 || { warn "firewall-cmd not found"; return 1; }
+  local _
+  for _ in {1..10}; do
+    ip link show tailscale0 >/dev/null 2>&1 && break
+    sleep 1
+  done
+  ip link show tailscale0 >/dev/null 2>&1 || { warn "tailscale0 interface is missing"; return 1; }
+
+  LAN_IF="$(detect_lan_interface)"
+  ensure_lan_context || return 1
+  info "LAN interface ${LAN_IF} (zone ${LAN_ZONE}); tailnet interface tailscale0 (zone tailscale)."
+
+  if ! firewall-cmd --get-zones | tr ' ' '\n' | grep -qx tailscale; then
+    firewall-cmd --permanent --new-zone=tailscale || return 1
+  fi
+  if ! firewall-cmd --permanent --zone=tailscale --query-service=ssh >/dev/null 2>&1; then
+    firewall-cmd --permanent --zone=tailscale --add-service=ssh || return 1
+  fi
+  if ! firewall-cmd --permanent --zone=tailscale --query-interface=tailscale0 >/dev/null 2>&1; then
+    firewall-cmd --permanent --zone=tailscale --add-interface=tailscale0 || return 1
+  fi
+  local zone
+  while IFS= read -r zone; do
+    [[ -n "$zone" && "$zone" != "tailscale" ]] || continue
+    if firewall-cmd --permanent --zone="$zone" --query-service=ssh >/dev/null 2>&1; then
+      firewall-cmd --permanent --zone="$zone" --remove-service=ssh || return 1
+    fi
+  done < <(firewall-cmd --get-zones | tr ' ' '\n')
+  firewall-cmd --reload || return 1
+
+  if ! firewall-cmd --zone=tailscale --query-service=ssh >/dev/null 2>&1; then
+    warn "tailscale zone is not allowing ssh after reload"
+    return 1
+  fi
+  while IFS= read -r zone; do
+    [[ -n "$zone" && "$zone" != "tailscale" ]] || continue
+    if firewall-cmd --zone="$zone" --query-service=ssh >/dev/null 2>&1; then
+      warn "ssh is still allowed in zone ${zone}"
+      return 1
+    fi
+  done < <(firewall-cmd --get-zones | tr ' ' '\n')
+  info "Firewall OK: ssh allowed on tailscale0 only; not allowed on ${LAN_ZONE} (${LAN_IF})."
+  return 0
+}
+
+step_close_lan_ports() {
+  local port
+  ensure_lan_context || return 1
+  info "Removing broad LAN port ranges 1025-65535/{tcp,udp} from zone ${LAN_ZONE} (${LAN_IF})..."
+  for port in "1025-65535/tcp" "1025-65535/udp"; do
+    if firewall-cmd --permanent --zone="${LAN_ZONE}" --query-port="$port" >/dev/null 2>&1; then
+      firewall-cmd --permanent --zone="${LAN_ZONE}" --remove-port="$port" || return 1
+    fi
+  done
+  firewall-cmd --reload || return 1
+  for port in "1025-65535/tcp" "1025-65535/udp"; do
+    if firewall-cmd --zone="${LAN_ZONE}" --query-port="$port" >/dev/null 2>&1; then
+      warn "port range ${port} is still open in ${LAN_ZONE}"
+      return 1
+    fi
+  done
+  info "Broad LAN high-port allowance removed from ${LAN_ZONE}. Re-add only required ports/services."
+  return 0
+}
+
+step_sysctl() {
+  info "Applying sysctl hardening to ${SYSCTL_FILE}..."
+  [[ ! -L "$SYSCTL_FILE" ]] || { warn "refusing symlinked sysctl destination: ${SYSCTL_FILE}"; return 1; }
+  [[ ! -e "$SYSCTL_FILE" || -f "$SYSCTL_FILE" ]] || { warn "refusing non-regular sysctl destination: ${SYSCTL_FILE}"; return 1; }
+  backup_path "$SYSCTL_FILE" || { warn "failed to back up ${SYSCTL_FILE}"; return 1; }
+  if ! write_root_file_atomic "$SYSCTL_FILE" 644 <<'EOF'
+# Managed by offensive-box-setup/scripts/harden-ssh.sh
+kernel.kptr_restrict = 1
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 1
+kernel.randomize_va_space = 2
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 1
+fs.protected_regular = 1
+net.ipv4.ip_forward = 0
+net.ipv6.conf.all.forwarding = 0
+EOF
+  then
+    warn "failed to write ${SYSCTL_FILE}"
+    return 1
+  fi
+  sysctl -p "$SYSCTL_FILE" >/dev/null || { warn "sysctl -p ${SYSCTL_FILE} failed"; return 1; }
+  local kptr
+  kptr="$(sysctl -n kernel.kptr_restrict 2>/dev/null || true)"
+  [[ "$kptr" == "1" ]] || { warn "kernel.kptr_restrict is '${kptr}', expected 1"; return 1; }
+  info "sysctl applied: kernel.kptr_restrict=${kptr}."
+  return 0
+}
+
+step_patch() {
+  info "Applying pending package updates (dnf -y upgrade --refresh)..."
+  if ! dnf -y upgrade --refresh; then
+    warn "dnf upgrade failed; check network/repos and rerun"
+    return 1
+  fi
+
+  info "Configuring automatic DNF5 security updates..."
+  if ! rpm -q dnf5-plugin-automatic >/dev/null 2>&1; then
+    dnf -y install dnf5-plugin-automatic || { warn "failed to install dnf5-plugin-automatic"; return 1; }
+  fi
+  [[ ! -L "$AUTO_CONF_DIR" ]] || { warn "refusing symlinked directory: ${AUTO_CONF_DIR}"; return 1; }
+  install -d -m 755 "$AUTO_CONF_DIR" || { warn "failed to create ${AUTO_CONF_DIR}"; return 1; }
+  [[ ! -L "$AUTO_CONF" ]] || { warn "refusing symlinked destination: ${AUTO_CONF}"; return 1; }
+  [[ ! -e "$AUTO_CONF" || -f "$AUTO_CONF" ]] || { warn "refusing non-regular destination: ${AUTO_CONF}"; return 1; }
+  backup_path "$AUTO_CONF" || { warn "failed to back up ${AUTO_CONF}"; return 1; }
+  if ! write_root_file_atomic "$AUTO_CONF" 644 <<'EOF'
+[commands]
+upgrade_type = security
+apply_updates = yes
+download_updates = yes
+reboot = never
+EOF
+  then
+    warn "failed to write ${AUTO_CONF}"
+    return 1
+  fi
+  systemctl enable --now dnf5-automatic.timer || { warn "failed to enable dnf5-automatic.timer"; return 1; }
+  systemctl is-enabled --quiet dnf5-automatic.timer || return 1
+  systemctl is-active --quiet dnf5-automatic.timer || return 1
+  info "Automatic security updates enabled (dnf5-automatic.timer, security advisories only, no auto-reboot)."
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# SSH / Tailscale modes
+# ---------------------------------------------------------------------------
+
+mode_openssh() {
+  require_root
+  if $DRY_RUN; then
+    info "[dry-run] Would enforce key-only OpenSSH in ${SSHD_DROPIN} and restart sshd (requires ${AUTH_KEYS})."
+    return 0
+  fi
+  [[ -x "$SSHD_BIN" ]] || { warn "sshd not found at ${SSHD_BIN}"; return 1; }
+  require_authorized_key || return 1
+
+  install -d -m 700 -o "$USER_NAME" -g "$USER_GROUP" "${USER_HOME}/.ssh" || return 1
+  chown "${USER_NAME}:${USER_GROUP}" "$AUTH_KEYS" || return 1
+  chmod 600 "$AUTH_KEYS" || return 1
+  info "Valid authorized key(s) present for ${USER_NAME}."
+
+  local backup=""
+  if [[ -f "$SSHD_DROPIN" ]]; then
+    backup="/root/99-hardening.conf.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -a "$SSHD_DROPIN" "$backup" || return 1
+    info "Backed up existing drop-in to ${backup}"
+  fi
+  backup_path "$SSHD_DROPIN" || { warn "failed to back up ${SSHD_DROPIN}"; return 1; }
+
+  install -d -m 755 /etc/ssh/sshd_config.d || return 1
+  local tmp
+  tmp="$(mktemp /etc/ssh/sshd_config.d/.99-hardening.XXXXXX)" || return 1
+  if ! cat > "$tmp" <<EOF
+# Managed by offensive-box-setup/scripts/harden-ssh.sh
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+GSSAPIAuthentication no
+AllowUsers ${USER_NAME}
+MaxAuthTries 3
+EOF
+  then
+    rm -f "$tmp"
+    warn "failed to write temporary sshd drop-in"
+    return 1
+  fi
+  chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
+  chown root:root "$tmp" || { rm -f "$tmp"; return 1; }
+  mv -f "$tmp" "$SSHD_DROPIN" || { rm -f "$tmp"; return 1; }
+
+  restore_dropin() {
+    rm -f "$SSHD_DROPIN"
+    if [[ -n "$backup" ]]; then cp -a "$backup" "$SSHD_DROPIN" || true; fi
+  }
+
+  if ! "$SSHD_BIN" -t; then
+    restore_dropin
+    warn "sshd config syntax test failed; change reverted, sshd not restarted"
+    return 1
+  fi
+
+  local effective
+  effective="$(sshd_effective)"
+  if ! verify_effective "$effective"; then
+    printf '%s\n' "$effective" >&2
+    restore_dropin
+    warn "effective config mismatch (another sshd_config.d file wins); change reverted, sshd not restarted"
+    return 1
+  fi
+
+  systemctl restart sshd || { warn "sshd failed to restart"; return 1; }
+  systemctl is-active --quiet sshd || { systemctl status sshd --no-pager -l || true; warn "sshd is not active"; return 1; }
+
+  info "OpenSSH is hardened and restarted. Effective settings:"
+  printf '%s\n' "$effective"
+  info "TEST NOW from phone in a NEW session: ssh ${USER_NAME}@${TAILNET_HOST}"
+  info "Do not close existing sessions until key-only login succeeds."
+  info "Rollback: rm -f ${SSHD_DROPIN} && systemctl restart sshd"
+  return 0
+}
+
+mode_tailscale_ssh() {
+  require_root
+  if $DRY_RUN; then
+    info "[dry-run] Would run: tailscale set --ssh (RunSSH currently $(ts_ssh_enabled && echo true || echo false))."
+    return 0
+  fi
+  command -v tailscale >/dev/null 2>&1 || { warn "tailscale command not found"; return 1; }
+  systemctl is-enabled --quiet tailscaled || systemctl enable tailscaled || return 1
+  systemctl is-active --quiet tailscaled || systemctl start tailscaled || return 1
+
+  info "Enabling Tailscale SSH (tailscale set --ssh)..."
+  # Use `tailscale set` (not `tailscale up`), which changes only --ssh and preserves
+  # existing non-default prefs such as --accept-routes / --exit-node-allow-lan-access / --operator.
+  if ! tailscale set --ssh; then
+    warn "tailscale set --ssh failed; inspect 'tailscale debug prefs' and retry"
+    return 1
+  fi
+  ts_ssh_enabled || { warn "RunSSH is still false; check 'tailscale status'"; return 1; }
+  info "Tailscale SSH enabled on this node (RunSSH=true)."
+
+  cat <<EOF
+
+REQUIRED - Tailscale admin console -> Access controls -> merge into policy JSON:
+
+  "ssh": [
+    {
+      "action": "accept",
+      "src": ["autogroup:member"],
+      "dst": ["autogroup:self"],
+      "users": ["autogroup:nonroot"]
+    }
+  ]
+
+Save the policy, then from the phone (Tailscale ON; no SSH key or password needed):
+    ssh ${USER_NAME}@${TAILNET_HOST}
+
+OpenSSH sshd is still running as a fallback for now.
+After Tailscale SSH works from the phone, run:
+    sudo ./scripts/harden-ssh.sh disable-openssh
+EOF
+  return 0
+}
+
+mode_disable_openssh() {
+  require_root
+  if $DRY_RUN; then
+    if ts_ssh_enabled; then
+      info "[dry-run] Would disable/stop sshd (Tailscale SSH RunSSH=true)."
+    else
+      info "[dry-run] Would refuse: Tailscale SSH is not enabled (RunSSH=false)."
+    fi
+    return 0
+  fi
+  ts_ssh_enabled || { warn "Tailscale SSH is not enabled (RunSSH=false); refusing to disable OpenSSH"; return 1; }
+  info "Disabling/stopping OpenSSH sshd (Tailscale SSH stays enabled)..."
+  systemctl disable --now sshd || { warn "failed to disable sshd"; return 1; }
+  info "OpenSSH sshd disabled. Verify phone access: ssh ${USER_NAME}@${TAILNET_HOST}"
+  info "Fallback if needed: sudo systemctl enable --now sshd"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Status / full
+# ---------------------------------------------------------------------------
+
+print_summary() {
+  local errors="$1"
+  printf '\n'
+  info "Summary"
+  info "Target user: ${USER_NAME} (${USER_HOME}); tailnet host: ${TAILNET_HOST}"
+  info "sshd: active=$(systemctl is-active sshd 2>&1 || true) enabled=$(systemctl is-enabled sshd 2>&1 || true)"
+  if ts_ssh_enabled 2>/dev/null; then
+    info "Tailscale SSH: ENABLED (RunSSH=true)"
+  else
+    info "Tailscale SSH: disabled (RunSSH=false)"
+  fi
+  info "firewalld: active=$(systemctl is-active firewalld 2>&1 || true) enabled=$(systemctl is-enabled firewalld 2>&1 || true)"
+  info "auditd: active=$(systemctl is-active auditd 2>&1 || true) enabled=$(systemctl is-enabled auditd 2>&1 || true)"
+  info "sysctl kernel.kptr_restrict=$(sysctl -n kernel.kptr_restrict 2>/dev/null || echo unknown)"
+  info "dnf5-automatic.timer: active=$(systemctl is-active dnf5-automatic.timer 2>&1 || true) enabled=$(systemctl is-enabled dnf5-automatic.timer 2>&1 || true)"
+  if (( REBOOT_NEEDED == 1 )); then
+    info "REBOOT NEEDED: ${REBOOT_REASON}"
+  else
+    info "Kernel: $(uname -r) (no pending kernel change detected)"
+  fi
+  if [[ "$SSH_MODE" == "tailscale-ssh" ]] && systemctl is-active --quiet sshd; then
+    info "OpenSSH is still running as fallback. After phone test: sudo $0 disable-openssh"
+  fi
+  info "Errors: ${errors} | log: ${LOG_FILE:-n/a} | backups: ${BACKUP_DIR:-n/a}"
+}
+
+mode_full() {
+  require_root
+
+  # Preflight before changing anything
+  command -v firewall-cmd >/dev/null 2>&1 || die "firewall-cmd not found (firewalld required)"
+  command -v tailscale >/dev/null 2>&1 || die "tailscale not found"
+  command -v dnf >/dev/null 2>&1 || die "dnf not found"
+
+  if $DRY_RUN; then
+    info "DRY RUN - planned actions (no changes):"
+    info "Target user: ${USER_NAME} (${USER_HOME}); tailnet host: ${TAILNET_HOST}"
+    printf '%s\n' \
+      "  - ensure firewalld, auditd, tailscaled active+enabled" \
+      "  - firewall: ssh allowed only on tailscale zone (tailscale0); remove ssh from all other zones" \
+      "  - sysctl: write ${SYSCTL_FILE} (kptr_restrict=1 etc.)" \
+      "  - SSH mode: ${SSH_MODE}"
+    if [[ "$SSH_MODE" == "tailscale-ssh" ]]; then
+      printf '%s\n' "      tailscale set --ssh (keeps OpenSSH fallback; disable manually after phone test)"
+    else
+      printf '%s\n' "      write ${SSHD_DROPIN}, validate sshd -t/-T, restart sshd (password auth off)"
+    fi
+    if $CLOSE_LAN_PORTS; then
+      printf '%s\n' "  - remove 1025-65535/{tcp,udp} from LAN zone"
+    else
+      printf '%s\n' "  - keep existing LAN high-port policy (use --close-lan-ports to tighten)"
+    fi
+    if $SKIP_PATCH; then
+      printf '%s\n' "  - skip package upgrade + automatic security updates"
+    else
+      printf '%s\n' "  - dnf -y upgrade --refresh; install/enable dnf5-plugin-automatic (security only)"
+    fi
+    if $DO_REBOOT; then
+      printf '%s\n' "  - reboot at end if kernel update requires it"
+    else
+      printf '%s\n' "  - do not reboot automatically (run sudo reboot afterwards if needed)"
+    fi
+    return 0
+  fi
+
+  if [[ "$SSH_MODE" == "openssh" ]]; then
+    command -v sshd >/dev/null 2>&1 || [[ -x "$SSHD_BIN" ]] || die "openssh-server is not installed"
+    require_authorized_key || die "OpenSSH mode needs a phone public key first; nothing changed"
+  fi
+
+  local errors=0
+  info "Starting SSH hardening (mode: ${SSH_MODE}, backups: ${BACKUP_DIR})"
+  detect_reboot_needed
+
+  info "[1/5] Base services"
+  if ! step_base_services; then errors=$((errors + 1)); fi
+
+  info "[2/5] Firewall (tailscale-only SSH)"
+  if ! step_firewall; then errors=$((errors + 1)); fi
+
+  info "[3/5] sysctl hardening"
+  if ! step_sysctl; then errors=$((errors + 1)); fi
+
+  info "[4/5] SSH / Tailscale"
+  if [[ "$SSH_MODE" == "tailscale-ssh" ]]; then
+    if ! mode_tailscale_ssh; then errors=$((errors + 1)); fi
+  else
+    if ! mode_openssh; then errors=$((errors + 1)); fi
+  fi
+
+  if $CLOSE_LAN_PORTS; then
+    info "[4b/5] Tighten LAN firewall ports"
+    if ! step_close_lan_ports; then errors=$((errors + 1)); fi
+  fi
+
+  info "[5/5] Patches + automatic security updates"
+  if $SKIP_PATCH; then
+    info "Skipped by --skip-patch."
+  else
+    if ! step_patch; then errors=$((errors + 1)); fi
+  fi
+
+  detect_reboot_needed
+  print_summary "$errors"
+
+  if [[ "$SSH_MODE" == "openssh" ]]; then
+    info "Next: test key-only login from phone in a NEW session, then confirm password auth no longer works (ssh -o PreferredAuthentications=password ...)."
+  fi
+
+  if $DO_REBOOT; then
+    if (( errors == 0 && REBOOT_NEEDED == 1 )); then
+      info "Rebooting: ${REBOOT_REASON}"
+      sync
+      systemctl reboot
+    else
+      info "Reboot skipped (errors=${errors}, reboot_needed=${REBOOT_NEEDED})."
+    fi
+  elif (( REBOOT_NEEDED == 1 )); then
+    info "Reboot required to activate newest kernel: sudo reboot"
+  fi
+
+  if (( errors > 0 )); then
+    warn "Completed with ${errors} error(s); see log: ${LOG_FILE}"
+    return 1
+  fi
+  info "SSH hardening completed."
+  return 0
+}
+
+mode_status() {
+  info "Host: $(hostname) | $(uname -sr) | uptime: $(uptime -p 2>/dev/null || true)"
+  info "Target user: ${USER_NAME} (${USER_HOME}); tailnet host: ${TAILNET_HOST}"
+  info "SELinux: $(getenforce 2>/dev/null || echo unknown)"
+  info "sshd: active=$(systemctl is-active sshd 2>&1 || true) enabled=$(systemctl is-enabled sshd 2>&1 || true)"
+  if [[ ${EUID} -eq 0 ]]; then
+    info "Effective sshd auth settings:"
+    sshd_effective || true
+  else
+    info "Run with sudo to read effective sshd settings (config is root-only)."
+  fi
+  if command -v tailscale >/dev/null 2>&1; then
+    if ts_ssh_enabled; then
+      info "Tailscale SSH: enabled (RunSSH=true)"
+    else
+      info "Tailscale SSH: disabled (RunSSH=false)"
+    fi
+    local ts_line
+    ts_line="$(tailscale status --self=true --peers=false 2>/dev/null | head -n 1 || true)"
+    [[ -n "$ts_line" ]] || ts_line="unavailable"
+    info "Tailnet: ${ts_line}"
+  fi
+  info "firewalld: active=$(systemctl is-active firewalld 2>&1 || true) enabled=$(systemctl is-enabled firewalld 2>&1 || true)"
+  if command -v firewall-cmd >/dev/null 2>&1; then
+    info "Firewall active zones:"
+    firewall-cmd --get-active-zones 2>/dev/null || true
+    local zone
+    local -a zones=()
+    mapfile -t zones < <(
+      {
+        firewall-cmd --get-active-zones 2>/dev/null | awk '/^[^[:space:]]/ {print $1}'
+        firewall-cmd --get-default-zone 2>/dev/null || true
+        printf '%s\n' tailscale
+      } | awk 'NF' | sort -u
+    )
+    for zone in "${zones[@]}"; do
+      info "SSH service in ${zone} zone: $(firewall-cmd --zone="$zone" --query-service=ssh >/dev/null 2>&1 && echo yes || echo no/unknown)"
+    done
+  fi
+  info "auditd: active=$(systemctl is-active auditd 2>&1 || true) enabled=$(systemctl is-enabled auditd 2>&1 || true)"
+  info "sysctl kernel.kptr_restrict=$(sysctl -n kernel.kptr_restrict 2>/dev/null || echo unknown)"
+  info "dnf5-automatic.timer: active=$(systemctl is-active dnf5-automatic.timer 2>&1 || true) enabled=$(systemctl is-enabled dnf5-automatic.timer 2>&1 || true)"
+  local upd_out upd_rc upd_count
+  if upd_out="$(timeout 25 dnf -q check-update 2>/dev/null)"; then
+    upd_rc=0
+  else
+    upd_rc=$?
+  fi
+  if (( upd_rc == 0 || upd_rc == 100 )); then
+    upd_count="$(printf '%s\n' "$upd_out" | awk 'NF==3 && $2 ~ /\.fc[0-9]+/ {print $1}' | sort -u | wc -l)"
+    info "Pending updates: ${upd_count} package(s)"
+  else
+    info "Pending updates: unknown (dnf check failed or busy; rc=${upd_rc})"
+  fi
+  detect_reboot_needed
+  if (( REBOOT_NEEDED == 1 )); then info "REBOOT NEEDED: ${REBOOT_REASON}"; else info "Kernel: $(uname -r) (no pending kernel change)"; fi
+  info "Port 4000 listeners: $(ss -tln 2>/dev/null | grep -c ':4000 ' || true)"
+}
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+while (($# > 0)); do
+  case "$1" in
+    full|openssh|tailscale-ssh|disable-openssh|status)
+      [[ -z "$COMMAND" ]] || die "multiple commands given"
+      COMMAND="$1"
+      shift
+      ;;
+    --mode)
+      [[ $# -ge 2 ]] || die "--mode requires a value: tailscale-ssh or openssh"
+      SSH_MODE="$2"
+      SAW_OPTION=true
+      shift 2
+      ;;
+    --mode=*)
+      SSH_MODE="${1#*=}"
+      SAW_OPTION=true
+      shift
+      ;;
+    --user)
+      [[ $# -ge 2 ]] || die "--user requires a value"
+      USER_NAME="$2"
+      SAW_OPTION=true
+      shift 2
+      ;;
+    --user=*)
+      USER_NAME="${1#*=}"
+      SAW_OPTION=true
+      shift
+      ;;
+    --close-lan-ports)
+      CLOSE_LAN_PORTS=true
+      SAW_OPTION=true
+      shift
+      ;;
+    --skip-patch)
+      SKIP_PATCH=true
+      SAW_OPTION=true
+      shift
+      ;;
+    --reboot)
+      DO_REBOOT=true
+      SAW_OPTION=true
+      shift
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      SAW_OPTION=true
+      shift
+      ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+case "$SSH_MODE" in
+  tailscale-ssh|openssh) ;;
+  *) die "invalid --mode '${SSH_MODE}' (use tailscale-ssh or openssh)" ;;
+esac
+
+if [[ -z "$COMMAND" ]]; then
+  if $SAW_OPTION; then
+    COMMAND="full"
+  else
+    usage
+    exit 0
+  fi
+fi
+
+resolve_target
+
+case "$COMMAND" in
+  full) mode_full ;;
+  openssh) mode_openssh ;;
+  tailscale-ssh) mode_tailscale_ssh ;;
+  disable-openssh) mode_disable_openssh ;;
+  status) mode_status ;;
+  *) usage >&2; exit 2 ;;
+esac

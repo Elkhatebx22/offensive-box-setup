@@ -1,0 +1,342 @@
+# Offensive Box Setup
+
+Idempotent Bash setup for a **Fedora 45 workstation** and a **Debian/Ubuntu VPS security toolkit**, plus an optional Hyprland/DMS desktop add-on, SSH hardening, log retention, and a root-only interactive dashboard.
+
+The project is plain Bash + plain data manifests: no framework and no remote installers. Package lists and pinned tool versions live in [`manifests/`](manifests/) as INI/TSV files so the installers, dashboard, parity check, and upstream version check share one source of truth.
+
+> **Safety:** these scripts install packages, change services, and can harden SSH or firewall rules. Preview with `--dry-run` first, review the manifests, and use the offensive-security tooling only on systems you own or are explicitly authorized to test.
+
+## Quick Start
+
+### Requirements
+
+- **Workstation:** Fedora 45 (GNOME base, optional Hyprland/DMS add-on, SSH hardening).
+- **VPS:** Debian 12/13 or Ubuntu 22.04/24.04/26.04 on `amd64` or `arm64`.
+- Root/sudo for system-changing actions, plus network access.
+- `bash`, `git`, `make`, `shellcheck`, and `python3` for the offline validation suite.
+- Router helper: Python 3 standard library only.
+
+### Clone, validate, and open the dashboard
+
+```bash
+git clone https://github.com/Elkhatebx22/offensive-box-setup.git
+cd offensive-box-setup
+
+# Offline validation: syntax, ShellCheck, all tests, and non-strict parity
+make check
+
+# Root-only interactive dashboard: read-only scan + target-specific actions
+sudo ./dashboard.sh
+```
+
+`dashboard.sh` must run as root because its menu can change system packages and remote servers. Actions leave the full-screen view, run normally in the terminal, then return to the menu. `NO_COLOR=1` disables colors, non-UTF-8 locales use ASCII glyphs, and non-TTY/`TERM=dumb` runs use numbered prompts.
+
+### Direct installers
+
+```bash
+# 1. Fedora 45 GNOME base (includes system update/upgrade + verification)
+sudo ./scripts/install-fedora.sh --dry-run
+sudo ./scripts/install-fedora.sh
+
+# 2. Optional Hyprland/DMS add-on (after the GNOME base)
+sudo ./scripts/install-hyprland.sh --dry-run
+sudo ./scripts/install-hyprland.sh
+
+# 3. Debian/Ubuntu VPS hunting server
+./scripts/install-vps.sh --list
+./scripts/install-vps.sh --dry-run --yes
+sudo ./scripts/install-vps.sh --yes
+./scripts/install-vps.sh --verify
+```
+
+## Repository Layout
+
+```text
+offensive-box-setup/
+├── dashboard.sh                    # Root-only interactive dashboard
+├── manifests/
+│   ├── fedora-user-apps.ini        # Fedora base, optional, Hyprland/NVIDIA packages
+│   ├── fedora-pentest.ini          # Workstation pentest packages/pins/external rows
+│   └── vps-hunting-server.ini      # VPS apt packages, pins, and 46 tool rows
+├── scripts/
+│   ├── install-fedora.sh           # Fedora GNOME base orchestrator
+│   ├── install-hyprland.sh         # Hyprland/DMS add-on orchestrator
+│   ├── install-vps.sh              # VPS hunting-server stage dispatcher
+│   ├── harden-ssh.sh               # SSH/Tailscale/firewall/sysctl hardening
+│   ├── check-parity.sh             # Shared tool/data pin parity check
+│   ├── check-updates.sh            # Read-only upstream version check
+│   ├── fedora/                     # Stages 00–13, 99, Hyprland, verification
+│   ├── vps/                        # update, bootstrap, recon, http, fuzz,
+│   │                               # vuln, python, wordlists, verify
+│   └── maintenance/prune-logs.sh   # Dry-run-first 30-day log retention helper
+├── lib/
+│   ├── fedora/                     # Shared Fedora helpers
+│   ├── vps/                        # Shared VPS helpers
+│   └── dashboard/                  # Manifest, scan, remote SSH, UI helpers
+├── dotfiles/                       # zsh, kitty, Hyprland/DMS, Thunar, environment.d
+├── locks/                          # Hash-locked Python/Ruby dependencies (VPS)
+├── router/
+│   ├── WE_HG8145V5.py              # Optional Huawei router IP-rotation helper
+│   ├── test_router.py              # Router helper unit tests
+│   └── .env.example                # Placeholder credentials template
+├── tests/                          # Non-destructive Bash/Python test suites
+├── Makefile                        # check, lint, test, parity, prune-logs
+├── .shellcheckrc                   # Shared ShellCheck configuration
+├── .githooks/pre-commit            # Runs `make check` before commit
+├── .github/workflows/ci.yml        # GitHub Actions CI (make check)
+├── kitty-shortcuts.md              # Kitty keybindings cheat sheet
+└── README.md
+```
+
+Runtime `logs/` directories, `.env` files, router state/logs/history/locks, and `__pycache__` are gitignored.
+
+## 1. Fedora 45 Workstation Base
+
+Targets **Fedora 45 GNOME** and requires root for RPM/service stages. `--dry-run`, `--help`, and user-local pentest actions work without root.
+
+```bash
+sudo ./scripts/install-fedora.sh              # update system, run base stages, verify
+```
+
+| Flag | Effect |
+|---|---|
+| `--dry-run` | Preview without changing the system |
+| `--optional` | Include `[dev-optional]`: Java 25, Maven |
+| `--lms` | Include `[dev-lms]`: MariaDB, Valkey, Frappe/LMS build deps |
+| `--flatpak` | Include `[flatpak]` apps |
+| `--third-party` | Tailscale + VS Code via `06-extra-apps.sh --all` |
+| `--spotify` / `--spicetify` | Spotify Flatpak / Spotify + Spicetify CLI + Marketplace |
+| `--pentest` | Security/web pentest tooling (`08-pentest.sh --all`) |
+| `--appearance` | Apply saved GNOME dock/theme/wallpaper |
+| `--vencord` | Vencord Installer CLI, Discord patch, 40-plugin preset |
+| `--help` | Show help |
+
+### Fedora stages
+
+| Stage | What it does |
+|---|---|
+| `00-system-update.sh` | Refresh DNF metadata and upgrade installed Fedora packages (`dnf -y upgrade --refresh`) |
+| `01-repos-media.sh` | RPM Fusion, OpenH264, media codecs/players; opt-in `--spotify` / `--spicetify` |
+| `02-apps-fonts.sh` | Desktop apps and Arabic/UI/coding fonts; opt-in `--flatpak` |
+| `03-dev.sh` | Core dev toolchain; opt-in `--optional` (Java/Maven) and `--lms` |
+| `04-kvm.sh` | KVM/libvirt/QEMU/virt-manager, libvirt group and service |
+| `05-system.sh` | System/network/storage utilities and baseline services |
+| `06-extra-apps.sh` | Opt-in third-party apps (`--third-party` -> `--all`): Tailscale, VS Code |
+| `07-spicetify.sh` | Opt-in Spotify + Spicetify CLI/Marketplace setup |
+| `08-pentest.sh` | Opt-in security/web pentest toolchain (`--pentest`) |
+| `09-gnome-appearance.sh` | Opt-in GNOME appearance restore (`--appearance`) |
+| `10-zsh.sh` | zsh + autosuggestions + syntax highlighting; kitty nightly with Arabic bidi; dotfiles |
+| `11-clipboard.sh` | GPaste clipboard history + GNOME extension |
+| `12-memory.sh` | `uresourced` active-session protection + 8 GiB Btrfs swapfile fallback |
+| `13-vencord.sh` | Opt-in Vencord Discord client mod (`--vencord`) |
+| `99-verify.sh` | PASS/FAIL/WARN verification report |
+
+Base stages 00–05 and 10–12 run automatically, followed by `99-verify.sh`. Requested optional stages run automatically at their hook points; `07-spicetify.sh` is called from Stage 01, and the separate Hyprland add-on is run explicitly with `install-hyprland.sh`.
+
+## 2. Fedora 45 Hyprland / DMS Add-on
+
+```bash
+sudo ./scripts/install-hyprland.sh
+```
+
+> ⚠️ By default the login manager switches to **greetd + DMS greeter** (or SDDM
+> with `--sddm`). GNOME stays selectable; `switch-login.sh gdm` restores GDM.
+> `--no-greeter` installs packages without changing the display manager.
+
+| Flag / script | Effect |
+|---|---|
+| `install-hyprland.sh --dry-run` | Preview without changes |
+| `install-hyprland.sh --nvidia` | Run `nvidia-driver.sh --branch auto` first (refused for Kepler/470xx) |
+| `install-hyprland.sh --sddm` | Use SDDM (Wayland) instead of greetd |
+| `install-hyprland.sh --no-greeter` | Packages only; keep current display manager, no login configs |
+| `scripts/fedora/hyprland-dms.sh` | Enables COPRs `lionheartp/Hyprland`, `duxlabs/dms-git`, `duxlabs/dux-repo`; installs Hyprland/DMS/kitty/utilities + greetd/dux-greeter/SDDM; writes `/etc/greetd/config.toml` and `/etc/sddm.conf.d/10-wayland.conf`; links display-manager; enables user `dms.service` via `hyprland-session.target`; enables `dsearch.service`; adds user to `input`/`greeter` |
+| `scripts/fedora/nvidia-driver.sh` | Optional NVIDIA driver: `620` Turing+, `580xx` Maxwell/Pascal/Volta, `470xx` Kepler Xorg-only/refused; stays on nouveau/NVK when refused |
+| `scripts/fedora/dotfiles.sh` | Run WITHOUT sudo: copies `hypr/` + `Thunar/` to `~/.config`, sets DMS wallpaper, backs up `*.orig-f45`; keeps kitty unchanged |
+| `scripts/fedora/switch-login.sh` | `sudo ./scripts/fedora/switch-login.sh {greetd|sddm|gdm}` (`--dry-run` supported) |
+| `scripts/fedora/verify-hyprland.sh` | PASS/FAIL/WARN report for the add-on |
+
+### NVIDIA driver
+
+`nvidia-driver.sh [--branch auto|620|580|470xx] [--dry-run]` auto-selects the
+branch. Kepler cards such as the **GT 710** must stay on nouveau/NVK and skip
+`--nvidia`. Secure Boot MOK enrollment is manual.
+
+```bash
+# RTX/Turing+ or Maxwell/Pascal/Volta:
+sudo ./scripts/fedora/nvidia-driver.sh --dry-run
+sudo ./scripts/fedora/nvidia-driver.sh
+sudo ./scripts/install-hyprland.sh
+./scripts/fedora/dotfiles.sh   # normal user (optional)
+sudo systemctl reboot
+```
+
+At the greeter choose **Hyprland (uwsm-managed)**; GNOME remains selectable.
+
+## 3. VPS Hunting Server
+
+Pinned installer for Debian 12/13 or Ubuntu 22.04/24.04/26.04 (amd64/arm64).
+[`manifests/vps-hunting-server.ini`](manifests/vps-hunting-server.ini) is the source of truth; builds run as unprivileged `hunter`, installs as root.
+
+```bash
+./scripts/install-vps.sh --list                  # stages + pinned tools
+./scripts/install-vps.sh --dry-run --yes         # preview, no root needed
+sudo ./scripts/install-vps.sh --yes              # full install (includes update)
+sudo ./scripts/install-vps.sh --yes --only update
+sudo ./scripts/install-vps.sh --yes --only recon,http
+./scripts/install-vps.sh --verify                # unprivileged verification
+sudo -iu hunter /var/lib/vps-hunting/installer/install-vps.sh --verify
+sudo ./scripts/install-vps.sh --yes --force --only python
+```
+
+`update`/`bootstrap` run first in a full install; tool stages can run in any order after `bootstrap`. Run tools as `hunter` (`sudo -iu hunter`).
+
+### Manifest and stages
+
+Manifest format (`manifests/vps-hunting-server.ini`):
+
+1. **apt packages**: one name per line.
+2. **pinned values**: `KEY=value` (Go toolchain, massdns, gf, SecLists, nuclei templates, Assetnote wordlists).
+3. **tools**: tab-separated 9 columns:
+   `name  type  version  source  entry  deps  stage  workdir  verify`
+   - `go`: Go module path + version
+   - `pipx`: PyPI package + release, hash-locked in `locks/python/<name>.txt`
+   - `gem`: RubyGems package + release, hash-locked in `locks/ruby/<name>.txt`
+   - `gitpy`: git repo URL + full commit SHA; dependencies in `locks/python/<name>.txt`
+
+Python deps are locked in `locks/python/` (plus `build.txt`); Ruby gems in `locks/ruby/wpscan.txt`. Tool stamps include lock hashes. After pin/lock changes: preview with `--dry-run --yes`, install with `--yes --force`, then verify as `hunter`.
+
+| Stage | Installs |
+|---|---|
+| `update` | `apt-get update` + `apt-get -y upgrade` |
+| `bootstrap` | apt packages, `hunter` user/group, Go toolchain |
+| `recon` | subfinder, amass, assetfinder, asnmap, dnsx, tlsx, shuffledns, mapcidr, naabu, alterx, uncover, massdns |
+| `http` | httpx, katana, hakrawler, gau, getJS, jsluice, sourcemapper, csprecon, meg, gf, anew, unfurl, qsreplace, uro, notify |
+| `fuzz` | ffuf, gobuster, nomore403, crlfuzz, dalfox, subzy |
+| `vuln` | nuclei, gitleaks, wpscan, sqlmap, interactsh-client |
+| `python` | arjun, xnLinkFinder, XSStrike, knockpy, ParamSpider, commix, GraphQLmap, jwt_tool, smuggle |
+| `wordlists` | SecLists (pinned sparse checkout), Assetnote HTTP Archive subset, gf patterns, resolvers, nuclei templates |
+| `verify` | PASS/FAIL/WARN report (unprivileged) |
+
+`./scripts/install-vps.sh --list` shows the current 46 pinned tool rows
+(massdns is built from the pinned `MASSDNS_REF` value).
+
+### Paths and runtime
+
+- Binaries/wrappers: `/usr/local/bin`; Go toolchain: `/usr/local/go`
+- pipx venvs: `/opt/pipx`; Python git tools: `/opt/vps-hunting/{tools,venvs}`
+- Ruby gems: `/opt/vps-hunting/{gems,gem-bin}`
+- Config/data under `/opt/vps-hunting/`: `wordlists/SecLists`, `wordlists/Assetnote`, `config/gf` → `~/.gf`, `config/resolvers.txt`, `nuclei-templates` → `~/nuclei-templates`
+- Runtime user: `hunter` (`/home/hunter`); builds in `/var/lib/vps-hunting/build`
+- Locks: `/var/lib/vps-hunting/locks`; verify snapshot: `/var/lib/vps-hunting/installer`; stamps: `/var/lib/vps-hunting/stamps`
+- Logs: `/var/log/vps-hunting/<stage>/YYYYMMDD-HHMMSS.log` (root); `~/.local/state/vps-hunting/logs/<stage>/` (unprivileged)
+- Pins are immutable; no `curl | sh` or `@latest`. Root installs snapshot the installer/manifests/locks to the read-only verify directory. `--verify` refuses root; provider configs live under `hunter`'s `~/.config/...` with `chmod 600`.
+
+## 4. Verification, Logs, and SSH Hardening
+
+```bash
+sudo ./dashboard.sh          # root-only dashboard: fast scan + action menu
+./scripts/check-updates.sh   # read-only upstream comparison; no writes
+```
+
+`dashboard.sh` must run as root; its startup scan is read-only and covers host/target OS, parity, manifest inventory, and latest verification summary. It drives Fedora setup/verification, pentest tooling, SSH hardening, logs/retention, and remote VPS scan/verify/update over SSH (credentials kept in memory only).
+
+`check-updates.sh` reads pinned versions from `manifests/fedora-pentest.ini` and `manifests/vps-hunting-server.ini` and queries upstream without editing files; `--strict` exits non-zero if any pin is outdated or uncheckable. It needs `curl` and `python3` (optionally `git`); set `GITHUB_TOKEN` if needed.
+
+| Area | Verify | Logs |
+|---|---|---|
+| Fedora GNOME base | `sudo ./scripts/fedora/99-verify.sh` | `logs/<script-name>/` |
+| Hyprland/DMS add-on | `sudo ./scripts/fedora/verify-hyprland.sh` | `logs/<script-name>/` |
+| VPS hunting server | `sudo -iu hunter /var/lib/vps-hunting/installer/install-vps.sh --verify` | `/var/log/vps-hunting/<stage>/` or `~/.local/state/vps-hunting/logs/<stage>/` |
+| Cross-project parity | `./scripts/check-parity.sh` (or `--strict`) | n/a |
+| Upstream pin check | `./scripts/check-updates.sh` (or `--strict`) | n/a |
+| Shell lint + tests | `make check` / `make lint` / `make test` | n/a |
+
+### Log retention
+
+`scripts/maintenance/prune-logs.sh` enforces a default **30-day** policy, dry-run by default and never automatic. Logs are gitignored; never commit them. The dashboard's **Logs & cleanup** menu applies the same 30-day cleanup to the repository `logs/` directory on Fedora and to `/var/log/vps-hunting` plus `/home/hunter/.local/state/vps-hunting/logs` on Debian/Ubuntu.
+
+```bash
+make prune-logs                          # dry-run: files older than 30 days
+make prune-logs DAYS=14                  # dry-run with shorter threshold
+make prune-logs APPLY=1                  # delete files older than 30 days
+make prune-logs APPLY=1 DAYS=14          # delete files older than 14 days
+scripts/maintenance/prune-logs.sh --log-dir DIR --days N --apply
+```
+
+### SSH hardening (`scripts/harden-ssh.sh`)
+
+Idempotent root-required helper for Tailscale-only SSH, firewall zone cleanup, sysctl hardening, optional LAN high-port tightening, and security-only DNF5 automatic updates.
+
+```bash
+./scripts/harden-ssh.sh status
+sudo ./scripts/harden-ssh.sh full --mode tailscale-ssh --dry-run
+sudo ./scripts/harden-ssh.sh full --mode tailscale-ssh
+sudo ./scripts/harden-ssh.sh disable-openssh
+sudo ./scripts/harden-ssh.sh --user alice full --mode openssh
+```
+
+- `--user NAME` selects the target user (default `SUDO_USER` under `sudo`, else current user; direct root must pass `--user`).
+- `--mode tailscale-ssh` enables `tailscale set --ssh`; `--mode openssh` uses key-only auth. `--dry-run` changes nothing; `--skip-patch` skips DNF updates; `--reboot` reboots only for a newer kernel with no errors. Backups go under `/var/backups/system-hardening/<timestamp>/`; log is `/var/log/system-hardening.log`.
+
+### Lint and tests
+
+```bash
+# Preferred entry points (no root, no network, no system writes)
+make check        # bash -n + shellcheck + all tests + non-strict parity
+make lint         # bash -n + shellcheck only
+make test         # all Bash/Python test suites
+```
+
+Individual suites: `bash tests/test-libs.sh`, `tests/test-vps-libs.sh`, `tests/test-dashboard-libs.sh`, `tests/test-prune-logs.sh`, `tests/test-harden-ssh.sh`, and `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s router -p 'test_*.py'`.
+
+GitHub Actions runs the same `make check` workflow on pushes and pull requests; the tracked `.githooks/pre-commit` hook runs it locally before commits.
+
+## 5. Normal Apps and System Utilities
+
+Exact package lists: plain INI/TSV files under [`manifests/`](manifests/) ([`fedora-user-apps.ini`](manifests/fedora-user-apps.ini), [`vps-hunting-server.ini`](manifests/vps-hunting-server.ini)). Security tooling: Section 6.
+
+- **Fedora base:** GNOME apps and fonts, media codecs/players, dev toolchain (GCC/CMake, Git, Python/uv, Node, Go, Neovim), KVM/libvirt, network/storage/firmware utilities, zsh + kitty nightly (Arabic bidi), GPaste clipboard, `uresourced` + swap fallback.
+- **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper; `--vencord` Discord mod.
+- **Hyprland/DMS:** Hyprland/DMS stack, greetd/DMS greeter or SDDM, optional NVIDIA 620/580/470xx branches.
+- **VPS baseline:** apt base tools/build deps, Go `1.27.5`, Python/pipx + Ruby gem locks, recon utilities (`nmap`, `whois`, DNS clients).
+- **Shared baseline:** `git`, `curl`/`wget`, `jq`, `ripgrep`, `tmux`, `zip`/`unzip`, C/C++ toolchain, Python 3 + pip, Go. Workstation uses `uv`; VPS uses `pipx` + virtualenvs. Cloudflare WARP is excluded (no Fedora 45 repo metadata).
+
+## 6. Security Tools, Wordlists, and Templates
+
+Exact tool rows and pins: [`fedora-pentest.ini`](manifests/fedora-pentest.ini) and [`vps-hunting-server.ini`](manifests/vps-hunting-server.ini). Shared pins must match under `./scripts/check-parity.sh` (`--strict` also fails shared unpinned Fedora RPMs).
+
+- **Shared pinned tools (11):** `arjun` `2.2.7`, `dalfox` `v2.13.1`, `gau` `v2.2.4`, `gf` `dcd4c361f9f5`, `httpx` `v1.13.1`, `interactsh-client` `v1.4.1`, `jwt_tool` `3bc7407c` (v2.3.0), `katana` `v1.9.0`, `naabu` `v2.8.0`, `sqlmap` `1.10.12`, `tlsx` `v1.5.4`.
+- **Shared tools unpinned on workstation (9):** `asnmap` `v1.2.0`, `dnsx` `v1.3.1`, `ffuf` `v2.3.0`, `gitleaks` `v8.30.1`, `gobuster` `v3.8.2`, `nuclei` `v3.11.1`, `subfinder` `v2.17.0` (all Fedora RPMs; VPS pins these versions), `whatweb` (Fedora RPM; VPS apt), `massdns` `ca811416` (Fedora RPM; VPS source build).
+- **Shared pinned data:** SecLists `2026.2` (`145f1f45…`), Assetnote `2026-02-27`, gf patterns `dcd4c361…`, nuclei templates `v10.5.4`; nuclei wrappers force pinned templates.
+- **Workstation (`08-pentest.sh`):** `--web` (dnsenum, dnsmap, sherlock, exiftool, httpie, grpcurl, keepassxc, asciinema, lnav); `--network` (tcpdump, wireshark-cli, ngrep, tcpflow, proxychains-ng, sshuttle, sslscan, testssl, impacket, openldap/samba clients); `--external` (mitmproxy `12.3.2`, feroxbuster `v2.14.0`, trufflehog `v3.100.2`, jwt_tool); `--burp` `2026.12.4`; `--caido` `0.60.1`; `--wordlists`.
+- **VPS-only stages:** recon (amass `v5.1.3`, assetfinder, shuffledns, mapcidr, alterx, uncover); http (hakrawler, getJS, jsluice, sourcemapper, csprecon, meg, anew, unfurl, qsreplace, uro, notify); fuzz (nomore403, crlfuzz, subzy); vuln (wpscan `3.8.28`); python (xnLinkFinder `8.2`, xsstrike, knockpy, paramspider, commix, graphqlmap, smuggle).
+- **Paths:** workstation wordlists `~/tools/wordlists`, tools `~/.local/bin` and `~/.local/share/pentest`; VPS `/opt/vps-hunting`, binaries `/usr/local/bin`; provider configs live under `hunter`'s `~/.config/...` (`chmod 600`).
+
+## 7. Router IP Rotation Helper (optional)
+
+[`router/WE_HG8145V5.py`](router/WE_HG8145V5.py) is an optional Python 3 helper for Huawei HG8145V5 routers: rotate the public IP via WAN reconnect or reboot, inspect router/Wi-Fi/device/MAC-filter status (with `--json`), manage Wi-Fi MAC access, and keep IP history.
+
+```bash
+install -d -m 700 ~/.config/rotate-ip
+cp router/.env.example ~/.config/rotate-ip/.env
+chmod 600 ~/.config/rotate-ip/.env
+# edit ~/.config/rotate-ip/.env with ROUTER_USER / ROUTER_PASS
+
+python3 router/WE_HG8145V5.py --help
+python3 router/WE_HG8145V5.py --status --json
+python3 router/WE_HG8145V5.py --dry-run
+python3 router/WE_HG8145V5.py --mode wan
+python3 router/WE_HG8145V5.py --history
+```
+
+- HTTPS only (plain HTTP is refused); verification uses a CA certificate from `ROUTER_CA_CERT`, `--ca-cert`, or `~/.config/home-router-tls/ca.crt` when present.
+- Only `ROUTER_USER`, `ROUTER_PASS`, `ROUTER_LOG_FILE`, and `ROUTER_CA_CERT` are loaded from the private `.env`; values stay in-process and are not exported to child processes.
+- State/log/history/lock files default to `~/.local/state/rotate-ip/` and are gitignored.
+- Unit tests: `make test` (or `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s router -p 'test_*.py'`).
+
+## Secrets and Runtime State
+
+- Never commit real credentials, API keys, SSH private keys, or target data.
+- `router/.env.example` contains placeholders only; copy it to `~/.config/rotate-ip/.env` with mode `0600`.
+- `logs/`, `.env`, `router/*.log`, `router/*.lock`, `router/ip_history.txt`, and `__pycache__/` are ignored by Git.
+- Dashboard actions that connect to a VPS keep credentials in memory only and clear them when you disconnect.

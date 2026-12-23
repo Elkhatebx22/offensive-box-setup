@@ -1,0 +1,4 @@
+# Shared ShellCheck configuration (ShellCheck searches parent directories).
+shell=bash
+external-sources=true
+source-path=SCRIPTDIR
