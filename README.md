@@ -58,6 +58,7 @@ offensive-box-setup/
 │   ├── fedora-user-apps.ini        # Fedora base, optional, Hyprland/NVIDIA packages
 │   ├── fedora-pentest.ini          # Workstation pentest packages/pins/external rows
 │   ├── fedora-distrobox.ini        # Apt packages for the Distrobox Debian/Ubuntu container
+│   ├── fedora-local-apps.ini       # Pinned local/third-party apps + ownership fields
 │   └── vps-hunting-server.ini      # VPS apt packages, pins, and 46 tool rows
 ├── scripts/
 │   ├── install-fedora.sh           # Fedora GNOME base orchestrator
@@ -66,7 +67,7 @@ offensive-box-setup/
 │   ├── harden-ssh.sh               # SSH/Tailscale/firewall/sysctl hardening
 │   ├── check-parity.sh             # Shared tool/data pin parity check
 │   ├── check-updates.sh            # Read-only upstream version check
-│   ├── fedora/                     # Stages 00–13, 99, Hyprland, verification
+│   ├── fedora/                     # Stages 00–14, 99, audit-apps, Hyprland, verification
 │   ├── vps/                        # update, bootstrap, recon, http, fuzz,
 │   │                               # vuln, python, wordlists, verify
 │   └── maintenance/prune-logs.sh   # Dry-run-first 30-day log retention helper
@@ -110,6 +111,7 @@ sudo ./scripts/install-fedora.sh              # update system, run base stages, 
 | `--pentest` | Security/web pentest tooling (`08-pentest.sh --all`) |
 | `--appearance` | Apply saved GNOME dock/theme/wallpaper |
 | `--vencord` | Vencord Installer CLI, Discord patch, 40-plugin preset |
+| `--local-apps` | Pinned local/third-party apps (`14-local-apps.sh`): Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, Pi |
 | `--help` | Show help |
 
 ### Fedora stages
@@ -130,6 +132,7 @@ sudo ./scripts/install-fedora.sh              # update system, run base stages, 
 | `11-clipboard.sh` | GPaste clipboard history + GNOME extension |
 | `12-memory.sh` | `uresourced` active-session protection + 8 GiB Btrfs swapfile fallback |
 | `13-vencord.sh` | Opt-in Vencord Discord client mod (`--vencord`) |
+| `14-local-apps.sh` | Opt-in pinned local/third-party apps (`--local-apps`) from `manifests/fedora-local-apps.ini`: Antigravity IDE (`/opt`), Antigravity App + CLI (`agy`), GNOME GTK4 Theme Switcher, T3 Code (AppImage, icons, CLI runtime, wrappers, user service + drop-ins), OpenAI Codex CLI, and Pi coding agent |
 | `99-verify.sh` | PASS/FAIL/WARN verification report |
 
 Base stages 00–05 and 10–12 run automatically, followed by `99-verify.sh`. Requested optional stages run automatically at their hook points; `07-spicetify.sh` is called from Stage 01, and the separate Hyprland add-on is run explicitly with `install-hyprland.sh`.
@@ -261,13 +264,16 @@ sudo ./dashboard.sh          # root-only dashboard: fast scan + action menu
 
 `dashboard.sh` must run as root; its startup scan is read-only and covers host/target OS, parity, manifest inventory, and latest verification summary. It drives Fedora setup/verification, pentest tooling, SSH hardening, logs/retention, and remote VPS scan/verify/update over SSH (credentials kept in memory only).
 
-`check-updates.sh` reads pinned versions from `manifests/fedora-pentest.ini` and `manifests/vps-hunting-server.ini` and queries upstream without editing files; `--strict` exits non-zero if any pin is outdated or uncheckable. It needs `curl` and `python3` (optionally `git`); set `GITHUB_TOKEN` if needed.
+`check-updates.sh` reads pinned versions from `manifests/fedora-pentest.ini`, `manifests/fedora-local-apps.ini`, and `manifests/vps-hunting-server.ini` and queries upstream without editing files; `--strict` exits non-zero if any pin is outdated or uncheckable. It needs `curl` and `python3` (optionally `git`); set `GITHUB_TOKEN` if needed.
+
+`scripts/fedora/audit-apps.sh` is a read-only, non-root audit of the current Fedora machine against the setup manifests/scripts. It reports installed desktop RPM apps not declared in manifests (ignoring Fedora Workstation defaults), user-installed RPM packages from dnf5 transaction history not covered by manifests/scripts, undeclared **and missing** Flatpaks compared with `[flatpak]`, unmanaged user-local apps/tools (`~/.local/share/applications`, `~/.local/bin`, `~/.local/opt`, `~/Applications`, `/usr/local/bin`, unowned `/usr/share/applications` and `/opt` entries), declared `[external]` pentest tools missing from `~/.local/bin`, missing core packages, and uninstalled optional/add-on sections. Ownership fields in `manifests/fedora-local-apps.ini` mark the pinned Stage 14 apps (`antigravity-ide`, `antigravity`, `agy`, `gnome-theme-switcher`, `t3`, `t3code-desktop`, Codex, Pi, T3 AppImage, icons/desktops, `/usr/local/bin`, `/usr/share/applications`, `/opt`) as managed; the same fields drive the Stage 14 installers, and ownership-only manifest sections are rejected by validation. `--strict` exits non-zero on drift; `--no-flatpak`, `--no-local`, and `--verbose` narrow or expand the report.
 
 | Area | Verify | Logs |
 |---|---|---|
 | Fedora GNOME base | `sudo ./scripts/fedora/99-verify.sh` | `logs/<script-name>/` |
 | Hyprland/DMS add-on | `sudo ./scripts/fedora/verify-hyprland.sh` | `logs/<script-name>/` |
 | VPS hunting server | `sudo -iu hunter /var/lib/vps-hunting/installer/install-vps.sh --verify` | `/var/log/vps-hunting/<stage>/` or `~/.local/state/vps-hunting/logs/<stage>/` |
+| Installed apps audit | `./scripts/fedora/audit-apps.sh` (or `--strict`) | read-only (no logs) |
 | Cross-project parity | `./scripts/check-parity.sh` (or `--strict`) | n/a |
 | Upstream pin check | `./scripts/check-updates.sh` (or `--strict`) | n/a |
 | Shell lint + tests | `make check` / `make lint` / `make test` | n/a |
@@ -308,7 +314,7 @@ make lint         # bash -n + shellcheck only
 make test         # all Bash/Python test suites
 ```
 
-Individual suites: `bash tests/test-libs.sh`, `tests/test-vps-libs.sh`, `tests/test-dashboard-libs.sh`, `tests/test-prune-logs.sh`, `tests/test-harden-ssh.sh`, and `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s router -p 'test_*.py'`.
+Individual suites: `bash tests/test-libs.sh`, `tests/test-vps-libs.sh`, `tests/test-dashboard-libs.sh`, `tests/test-prune-logs.sh`, `tests/test-harden-ssh.sh`, `tests/test-audit-apps.sh`, and `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s router -p 'test_*.py'`.
 
 GitHub Actions runs the same `make check` workflow on pushes and pull requests; the tracked `.githooks/pre-commit` hook runs it locally before commits.
 
@@ -317,7 +323,7 @@ GitHub Actions runs the same `make check` workflow on pushes and pull requests; 
 Exact package lists: plain INI/TSV files under [`manifests/`](manifests/) ([`fedora-user-apps.ini`](manifests/fedora-user-apps.ini), [`vps-hunting-server.ini`](manifests/vps-hunting-server.ini)). Security tooling: Section 6.
 
 - **Fedora base:** GNOME apps and fonts, media codecs/players, dev toolchain (GCC/CMake, Git, Python/uv, Node, Go, Neovim), KVM/libvirt, Podman + Distrobox, network/storage/firmware utilities, zsh + kitty nightly (Arabic bidi), GPaste clipboard, `uresourced` + swap fallback.
-- **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper; `--vencord` Discord mod.
+- **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline, Trayscale; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper; `--vencord` Discord mod; `--local-apps` pinned Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, and Pi (all sha256-pinned in `manifests/fedora-local-apps.ini`; run standalone with `sudo ./scripts/fedora/14-local-apps.sh`).
 - **Hyprland/DMS:** Hyprland/DMS stack, greetd/DMS greeter or SDDM, optional NVIDIA 620/580/470xx branches.
 - **VPS baseline:** apt base tools/build deps, Go `1.27.5`, Python/pipx + Ruby gem locks, recon utilities (`nmap`, `whois`, DNS clients).
 - **Shared baseline:** `git`, `curl`/`wget`, `jq`, `ripgrep`, `tmux`, `zip`/`unzip`, C/C++ toolchain, Python 3 + pip, Go. Workstation uses `uv`; VPS uses `pipx` + virtualenvs. Cloudflare WARP is excluded (no Fedora 45 repo metadata).
@@ -329,7 +335,7 @@ Exact tool rows and pins: [`fedora-pentest.ini`](manifests/fedora-pentest.ini) a
 - **Shared pinned tools (11):** `arjun` `2.2.7`, `dalfox` `v2.13.1`, `gau` `v2.2.4`, `gf` `dcd4c361f9f5`, `httpx` `v1.13.1`, `interactsh-client` `v1.4.1`, `jwt_tool` `3bc7407c` (v2.3.0), `katana` `v1.9.0`, `naabu` `v2.8.0`, `sqlmap` `1.10.12`, `tlsx` `v1.5.4`.
 - **Shared tools unpinned on workstation (9):** `asnmap` `v1.2.0`, `dnsx` `v1.3.1`, `ffuf` `v2.3.0`, `gitleaks` `v8.30.1`, `gobuster` `v3.8.2`, `nuclei` `v3.11.1`, `subfinder` `v2.17.0` (all Fedora RPMs; VPS pins these versions), `whatweb` (Fedora RPM; VPS apt), `massdns` `ca811416` (Fedora RPM; VPS source build).
 - **Shared pinned data:** SecLists `2026.2` (`145f1f45…`), Assetnote `2026-02-27`, gf patterns `dcd4c361…`, nuclei templates `v10.5.4`; nuclei wrappers force pinned templates.
-- **Workstation (`08-pentest.sh`):** `--web` (dnsenum, dnsmap, sherlock, exiftool, httpie, grpcurl, keepassxc, asciinema, lnav); `--network` (tcpdump, wireshark-cli, ngrep, tcpflow, proxychains-ng, sshuttle, sslscan, testssl, impacket, openldap/samba clients); `--external` (mitmproxy `12.3.2`, feroxbuster `v2.14.0`, trufflehog `v3.100.2`, jwt_tool); `--burp` `2026.12.4`; `--caido` `0.60.1`; `--wordlists`.
+- **Workstation (`08-pentest.sh`):** `--web` (dnsenum, dnsmap, sherlock, exiftool, httpie, grpcurl, keepassxc, asciinema, lnav); `--network` (tcpdump, wireshark-cli, ngrep, tcpflow, proxychains-ng, sshuttle, sslscan, testssl, impacket, openldap/samba clients); `--external` (mitmproxy `12.3.2`, feroxbuster `v2.14.0`, trufflehog `v3.100.2`, waybackurls `v0.1.0`, jwt_tool); `--burp` `2026.12.4`; `--caido` `0.60.1`; `--wordlists`.
 - **VPS-only stages:** recon (amass `v5.1.3`, assetfinder, shuffledns, mapcidr, alterx, uncover); http (hakrawler, getJS, jsluice, sourcemapper, csprecon, meg, anew, unfurl, qsreplace, uro, notify); fuzz (nomore403, crlfuzz, subzy); vuln (wpscan `3.8.28`); python (xnLinkFinder `8.2`, xsstrike, knockpy, paramspider, commix, graphqlmap, smuggle).
 - **Paths:** workstation wordlists `~/tools/wordlists`, tools `~/.local/bin` and `~/.local/share/pentest`; VPS `/opt/vps-hunting`, binaries `/usr/local/bin`; provider configs live under `hunter`'s `~/.config/...` (`chmod 600`).
 

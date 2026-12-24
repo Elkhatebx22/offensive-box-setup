@@ -69,6 +69,119 @@ ini_get() {
     ' "$file" 2>/dev/null
 }
 
+LOCAL_APPS_DOC="$ROOT_DIR/manifests/fedora-local-apps.ini"
+
+local_apps_ide_ok() {
+    local dir bin_sha icon_name icon_sha desktop icon opt_dir system_bin
+    opt_dir=$(local_app_first_word "$LOCAL_APPS_DOC" antigravity-ide system_opt_dirs)
+    dir="/opt/$opt_dir"
+    bin_sha=$(local_app_get "$LOCAL_APPS_DOC" antigravity-ide binary_sha256)
+    icon_name=$(local_app_get "$LOCAL_APPS_DOC" antigravity-ide icon_name)
+    icon_sha=$(local_app_get "$LOCAL_APPS_DOC" antigravity-ide icon_sha256)
+    desktop=$(local_app_first_word "$LOCAL_APPS_DOC" antigravity-ide system_desktops)
+    system_bin=$(local_app_first_word "$LOCAL_APPS_DOC" antigravity-ide system_bins)
+    [[ -n $opt_dir && -x $dir/antigravity-ide && -x $dir/bin/antigravity-ide ]] || return 1
+    sha256_matches "$dir/antigravity-ide" "$bin_sha" || return 1
+    [[ -f $dir/chrome-sandbox && $(stat -c '%a %u:%g' "$dir/chrome-sandbox" 2>/dev/null || true) == "4755 0:0" ]] || return 1
+    [[ -L "/usr/local/bin/$system_bin" \
+        && $(readlink "/usr/local/bin/$system_bin" 2>/dev/null || true) == "$dir/bin/antigravity-ide" ]] || return 1
+    icon="/usr/share/icons/hicolor/scalable/apps/$icon_name"
+    [[ -f $icon ]] && sha256_matches "$icon" "$icon_sha" || return 1
+    [[ -f "/usr/share/applications/$desktop" ]]
+}
+
+local_apps_app_ok() {
+    local dir app_dir_name binary_name bin_sha asar_sha icon_name icon_sha desktop bins bin
+    local -a bin_list=()
+    app_dir_name=$(local_app_first_word "$LOCAL_APPS_DOC" antigravity-app app_dirs)
+    dir="$TARGET_HOME/.local/opt/$app_dir_name"
+    binary_name=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app binary_name)
+    bin_sha=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app binary_sha256)
+    asar_sha=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app asar_sha256)
+    icon_name=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app icon_name)
+    icon_sha=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app icon_sha256)
+    desktop=$(local_app_first_word "$LOCAL_APPS_DOC" antigravity-app desktops)
+    bins=$(local_app_get "$LOCAL_APPS_DOC" antigravity-app bins)
+    [[ -n $app_dir_name && -x $dir/$binary_name && -f $dir/resources/app.asar ]] || return 1
+    sha256_matches "$dir/$binary_name" "$bin_sha" || return 1
+    sha256_matches "$dir/resources/app.asar" "$asar_sha" || return 1
+    sha256_matches "$TARGET_HOME/.local/share/icons/hicolor/512x512/apps/$icon_name" "$icon_sha" || return 1
+    [[ -f "$TARGET_HOME/.local/share/applications/$desktop" ]] || return 1
+    IFS=$' \t,' read -r -a bin_list <<< "$bins"
+    for bin in "${bin_list[@]}"; do
+        [[ -L "$TARGET_HOME/.local/bin/$bin" \
+            && $(readlink "$TARGET_HOME/.local/bin/$bin" 2>/dev/null || true) == "$dir/$binary_name" ]] || return 1
+    done
+}
+
+local_apps_agy_ok() {
+    local bin_sha bin
+    bin_sha=$(local_app_get "$LOCAL_APPS_DOC" agy binary_sha256)
+    bin=$(local_app_first_word "$LOCAL_APPS_DOC" agy bins)
+    sha256_matches "$TARGET_HOME/.local/bin/$bin" "$bin_sha"
+}
+
+local_apps_gtk4_ok() {
+    local script_sha desktop_sha script desktop
+    script_sha=$(local_app_get "$LOCAL_APPS_DOC" gnome-gtk4-theme-switcher script_sha256)
+    desktop_sha=$(local_app_get "$LOCAL_APPS_DOC" gnome-gtk4-theme-switcher desktop_sha256)
+    script=$(local_app_first_word "$LOCAL_APPS_DOC" gnome-gtk4-theme-switcher bins)
+    desktop=$(local_app_first_word "$LOCAL_APPS_DOC" gnome-gtk4-theme-switcher desktops)
+    sha256_matches "$TARGET_HOME/.local/bin/$script" "$script_sha"         && sha256_matches "$TARGET_HOME/.local/share/applications/$desktop" "$desktop_sha"
+}
+
+local_apps_t3_ok() {
+    local version appimage appimage_sha cli_sha cli_versions_rel runtime desktop service dropin bins bin
+    local -a bin_list=()
+    version=$(local_app_get "$LOCAL_APPS_DOC" t3-code version)
+    appimage=$(local_app_first_word "$LOCAL_APPS_DOC" t3-code appimages)
+    appimage_sha=$(local_app_get "$LOCAL_APPS_DOC" t3-code appimage_sha256)
+    cli_sha=$(local_app_get "$LOCAL_APPS_DOC" t3-code cli_binary_sha256)
+    cli_versions_rel=$(local_app_get "$LOCAL_APPS_DOC" t3-code cli_versions_rel)
+    runtime="$TARGET_HOME/$cli_versions_rel/$version"
+    desktop=$(local_app_first_word "$LOCAL_APPS_DOC" t3-code desktops)
+    service=$(local_app_get "$LOCAL_APPS_DOC" t3-code service)
+    bins=$(local_app_get "$LOCAL_APPS_DOC" t3-code bins)
+    sha256_matches "$TARGET_HOME/Applications/$appimage" "$appimage_sha" || return 1
+    sha256_matches "$runtime/t3" "$cli_sha" || return 1
+    [[ -f $runtime/.install-complete ]] || return 1
+    [[ -f "$TARGET_HOME/.local/share/applications/$desktop" ]] || return 1
+    [[ -f "$TARGET_HOME/.config/systemd/user/$service" ]] || return 1
+    IFS=$' \t,' read -r -a bin_list <<< "$bins"
+    for bin in "${bin_list[@]}"; do
+        [[ -x "$TARGET_HOME/.local/bin/$bin" ]] || return 1
+    done
+    for dropin in "$TARGET_HOME/.config/systemd/user.conf.d/90-t3code-protect.conf"         "$TARGET_HOME/.config/systemd/user/${service}.d/90-t3code-protect.conf"         "$TARGET_HOME/.config/systemd/user/app.slice.d/90-t3code-protect.conf"         "$TARGET_HOME/.config/systemd/user/init.scope.d/90-t3code-protect.conf"; do
+        [[ -f $dropin ]] || return 1
+    done
+}
+
+local_apps_codex_ok() {
+    local version target standalone release bin_sha bin
+    version=$(local_app_get "$LOCAL_APPS_DOC" codex version)
+    target=$(local_app_get "$LOCAL_APPS_DOC" codex target)
+    standalone="$TARGET_HOME/$(local_app_get "$LOCAL_APPS_DOC" codex install_rel)"
+    release="$standalone/releases/${version}-${target}"
+    bin_sha=$(local_app_get "$LOCAL_APPS_DOC" codex binary_sha256)
+    bin=$(local_app_first_word "$LOCAL_APPS_DOC" codex bins)
+    sha256_matches "$release/bin/codex" "$bin_sha" || return 1
+    [[ -L $release/codex && -L $standalone/current && -L "$TARGET_HOME/.local/bin/$bin" ]]
+}
+
+local_apps_pi_ok() {
+    local version install_root current_ver cli_sha release wrapper bin
+    version=$(local_app_get "$LOCAL_APPS_DOC" pi version)
+    install_root="$TARGET_HOME/$(local_app_get "$LOCAL_APPS_DOC" pi install_rel)"
+    release="$install_root/releases/$version"
+    cli_sha=$(local_app_get "$LOCAL_APPS_DOC" pi cli_sha256)
+    wrapper="$TARGET_HOME/.pi/agent/bin/pi"
+    bin=$(local_app_first_word "$LOCAL_APPS_DOC" pi bins)
+    sha256_matches "$release/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$cli_sha" || return 1
+    [[ -f $release/metadata.json && -f $release/package.json && -f $release/package-lock.json ]] || return 1
+    current_ver=$(cat "$install_root/current-version" 2>/dev/null || true)
+    [[ $current_ver == "$version" && -x $wrapper && -L "$TARGET_HOME/.local/bin/$bin" ]]
+}
+
 gsettings_value_is() {
     local schema=$1 key=$2 want=$3 got
     got=$(gnome_get_gsettings "$schema" "$key")
@@ -203,7 +316,7 @@ main() {
 
     step "Development tools"
     local cmd
-    for cmd in gcc g++ cmake ninja meson make python3 pip3 node npm yarn uv go git gh rg fd fzf zoxide eza bat tmux nvim jq yq podman podman-compose distrobox shellcheck strace gdb; do
+    for cmd in gcc g++ cmake ninja meson make python3 pip3 npm yarn uv go git gh rg fd fzf zoxide eza bat tmux nvim jq yq podman podman-compose distrobox shellcheck strace gdb; do
         check "command: $cmd" command -v "$cmd"
     done
     soft_check "optional: java" command -v java
@@ -267,6 +380,15 @@ main() {
     check "GNOME notifications shortcut is Super+M" \
         gsettings_value_is org.gnome.shell.keybindings toggle-message-tray "['<Super>m']"
     soft_check "GPaste daemon active (relogin if pending)" gpaste_daemon_active
+
+    step "Pinned local apps (soft checks, opt-in Stage 14)"
+    soft_check "optional: Antigravity IDE (/opt + launcher + desktop + icon)" local_apps_ide_ok
+    soft_check "optional: Antigravity App (user-local + desktop + icon)" local_apps_app_ok
+    soft_check "optional: Antigravity CLI (agy)" local_apps_agy_ok
+    soft_check "optional: GNOME GTK4 Theme Switcher" local_apps_gtk4_ok
+    soft_check "optional: T3 Code (AppImage + CLI runtime + service + drop-ins)" local_apps_t3_ok
+    soft_check "optional: OpenAI Codex CLI (pinned release tree)" local_apps_codex_ok
+    soft_check "optional: Pi coding agent (managed release tree)" local_apps_pi_ok
 
     step "Virtualization"
     check "virt-manager"                    rpm -q virt-manager

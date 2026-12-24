@@ -11,7 +11,8 @@
 #    11 GPaste clipboard history (Super+V, Windows-style)
 #    12 memory protection (uresourced MemoryLow + 8 GiB Btrfs swapfile)
 #    optional: 06-extra-apps (--third-party), 13-vencord (--vencord),
-#              08-pentest (--pentest), 09-gnome-appearance (--appearance)
+#              08-pentest (--pentest), 09-gnome-appearance (--appearance),
+#              14-local-apps (--local-apps)
 #    99 verification
 # =============================================================================
 set -euo pipefail
@@ -28,6 +29,7 @@ WITH_SPICETIFY=0
 WITH_PENTEST=0
 WITH_APPEARANCE=0
 WITH_VENCORD=0
+WITH_LOCAL_APPS=0
 
 usage() {
     cat <<EOF
@@ -42,8 +44,8 @@ Options:
                  mariadb + valkey services).
   --flatpak      Include optional system Flatpak apps from manifests/fedora-user-apps.ini
                  [flatpak] (Brave, Obsidian, Spotify, Notion, TickTick, Xmind,
-                 FDM, Termius, Outline client, OBS; Gear Lever is commented out
-                 as an optional AppImage manager).
+                 FDM, Termius, Outline client, Trayscale, OBS; Gear Lever is
+                 commented out as an optional AppImage manager).
   --third-party  Install opt-in third-party RPM apps via scripts/fedora/06-extra-apps.sh --all
                  (Tailscale, VS Code).
   --spotify      Install Spotify (system Flatpak from Flathub).
@@ -61,6 +63,10 @@ Options:
   --vencord      Install the pinned Vencord Installer CLI, patch Discord with
                  Vencord, and apply the curated plugin preset via
                  scripts/fedora/13-vencord.sh (close Discord before running).
+  --local-apps   Install the pinned local/third-party apps from
+                 manifests/fedora-local-apps.ini via scripts/fedora/14-local-apps.sh
+                 (Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code,
+                 OpenAI Codex CLI, Pi coding agent).
   -h, --help     Show this help.
 
 The full run starts with Stage 00 (refresh package metadata and upgrade
@@ -81,6 +87,7 @@ while (($#)); do
         --pentest)     WITH_PENTEST=1 ;;
         --appearance)  WITH_APPEARANCE=1 ;;
         --vencord)     WITH_VENCORD=1 ;;
+        --local-apps)  WITH_LOCAL_APPS=1 ;;
         -h|--help)     usage; exit 0 ;;
         *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
@@ -152,6 +159,11 @@ bash "$SCRIPTS_DIR/11-clipboard.sh" "${COMMON_ARGS[@]}"
 
 info "Stage 12 · Memory protection + swap fallback"
 bash "$SCRIPTS_DIR/12-memory.sh" "${COMMON_ARGS[@]}"
+
+if (( WITH_LOCAL_APPS )); then
+    info "Optional Stage 14 · pinned local / third-party apps"
+    bash "$SCRIPTS_DIR/14-local-apps.sh" "${COMMON_ARGS[@]}"
+fi
 
 if (( DRY_RUN )); then
     info "[dry-run] would run: 99-verify.sh"

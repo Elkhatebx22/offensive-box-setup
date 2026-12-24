@@ -12,7 +12,10 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 FEDORA_PENTEST="$ROOT_DIR/manifests/fedora-pentest.ini"
+FEDORA_LOCAL_APPS="$ROOT_DIR/manifests/fedora-local-apps.ini"
 VPS_MANIFEST="$ROOT_DIR/manifests/vps-hunting-server.ini"
+# shellcheck source=../lib/fedora/local-apps.sh
+source "$ROOT_DIR/lib/fedora/local-apps.sh"
 STRICT=0
 TIMEOUT=20
 JOBS=8
@@ -26,6 +29,8 @@ Read-only upstream check for pins in manifests/*.ini:
   - Python packages (PyPI) and Ruby gems (RubyGems)
   - GitHub release archives/tags and git commit pins
   - Shared data pins (SecLists, Assetnote, gf, nuclei templates, massdns)
+  - Local app pins (Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher,
+    T3 Code, OpenAI Codex CLI, Pi coding agent)
 
 Requires curl and python3 (git is optional for commit pins); network access
 is used for read-only lookups. Set GITHUB_TOKEN to raise GitHub API rate
@@ -54,7 +59,16 @@ for cmd in curl python3 awk grep sed sort; do
 done
 
 [[ -f $FEDORA_PENTEST && ! -L $FEDORA_PENTEST ]] || die "missing manifest file: $FEDORA_PENTEST"
+[[ -f $FEDORA_LOCAL_APPS && ! -L $FEDORA_LOCAL_APPS ]] || die "missing manifest file: $FEDORA_LOCAL_APPS"
 [[ -f $VPS_MANIFEST && ! -L $VPS_MANIFEST ]] || die "missing manifest file: $VPS_MANIFEST"
+local_apps_validate_manifest "$FEDORA_LOCAL_APPS" || die "invalid manifest file: $FEDORA_LOCAL_APPS"
+
+local_req() {
+    local section=$1 key=$2 val
+    val=$(local_app_get "$FEDORA_LOCAL_APPS" "$section" "$key")
+    [[ -n $val ]] || die "missing $key in manifest:fedora-local-apps [$section]"
+    printf '%s\n' "$val"
+}
 
 manifest_lines() {
     local file=$1
@@ -236,11 +250,56 @@ add_spec 7 "Pinned data" "Assetnote wordlists" "assetnote-date" "assetnote-cdn" 
 add_spec 7 "Pinned data" "Assetnote wordlists" "assetnote-date" "assetnote-cdn" \
     "${fed_pin[ASSETNOTE_TAG]}" "workstation"
 
+# Local app pins (manifests/fedora-local-apps.ini).
+raw_github_slug() {
+    local url=$1
+    if [[ $url =~ ^https://raw\.githubusercontent\.com/([^/]+/[^/]+)/[0-9a-f]{40}/ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        return 1
+    fi
+}
+
+antigravity_ide_version=$(local_req antigravity-ide version)
+antigravity_app_version=$(local_req antigravity-app version)
+agy_version=$(local_req agy version)
+gtk4_version=$(local_req gnome-gtk4-theme-switcher version)
+gtk4_script_url=$(local_req gnome-gtk4-theme-switcher script_url)
+t3_version=$(local_req t3-code version)
+t3_appimage_url=$(local_req t3-code appimage_url)
+codex_version=$(local_req codex version)
+pi_version=$(local_req pi version)
+pi_metadata_url=$(local_req pi metadata_url)
+pi_latest_url="${pi_metadata_url%/*}/latest"
+
+if ! gtk4_slug=$(raw_github_slug "$gtk4_script_url"); then
+    die "gnome-gtk4-theme-switcher script_url is not a pinned raw GitHub URL"
+fi
+if ! t3_slug=$(github_slug_from_url "$t3_appimage_url"); then
+    die "t3-code appimage_url is not a GitHub URL"
+fi
+
+add_spec 8 "Local apps" "Antigravity IDE" "antigravity-download" \
+    "antigravity/stable" "$antigravity_ide_version" "local-apps"
+add_spec 8 "Local apps" "Antigravity App" "antigravity-download" \
+    "antigravity-hub" "$antigravity_app_version" "local-apps"
+add_spec 8 "Local apps" "Antigravity CLI (agy)" "antigravity-cli" \
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_amd64.json" \
+    "$agy_version" "local-apps"
+add_spec 8 "Local apps" "GNOME GTK4 Theme Switcher" "git-head" \
+    "https://github.com/$gtk4_slug" "$gtk4_version" "local-apps"
+add_spec 8 "Local apps" "T3 Code" "github-release" \
+    "$t3_slug" "$t3_version" "local-apps"
+add_spec 8 "Local apps" "OpenAI Codex CLI" "codex-release" \
+    "openai/codex" "$codex_version" "local-apps"
+add_spec 8 "Local apps" "Pi coding agent" "json-version" \
+    "$pi_latest_url" "$pi_version" "local-apps"
+
 normalize_value() {
     local kind=$1 value=$2
     value=${value,,}
     case $kind in
-        go | pypi | gem | release | github-release)
+        go | pypi | gem | release | github-release | codex-release)
             value=${value#v}
             ;;
         go-toolchain)
@@ -281,6 +340,18 @@ try:
     print(data.get("tag_name", ""))
 except Exception:
     pass'
+    local PY_ANTIGRAVITY='import re,sys
+body = sys.stdin.read()
+pat = re.escape(sys.argv[1]) + r"/([0-9][0-9A-Za-z._-]*)/"
+vals = sorted(set(re.findall(pat, body)))
+print(vals[-1] if vals else "")'
+    local PY_AGY_BUILD='import json,re,sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+match = re.search(r"/antigravity-cli/([^/]+)/", data.get("url", ""))
+print(match.group(1) if match else data.get("version", ""))'
 
     case $kind in
         go-toolchain)
@@ -371,6 +442,43 @@ except Exception:
                     | sort -u | tail -n 1 || true)
             else
                 note="Assetnote CDN query failed"
+            fi
+            ;;
+        antigravity-download)
+            if body=$(curl -fsS --max-time "$TIMEOUT" \
+                "https://antigravity.google/download/" 2>/dev/null); then
+                latest=$(printf '%s' "$body" \
+                    | python3 -c "$PY_ANTIGRAVITY" "$target" 2>/dev/null || true)
+            else
+                note="Antigravity download page query failed"
+            fi
+            ;;
+        antigravity-cli)
+            if body=$(curl -fsS --max-time "$TIMEOUT" "$target" 2>/dev/null); then
+                latest=$(printf '%s' "$body" \
+                    | python3 -c "$PY_AGY_BUILD" 2>/dev/null || true)
+            else
+                note="Antigravity CLI manifest query failed"
+            fi
+            ;;
+        codex-release)
+            if body=$(github_api_get "https://api.github.com/repos/${target}/releases/latest"); then
+                latest=$(printf '%s' "$body" | python3 -c "$JSON_TAG" 2>/dev/null || true)
+                latest=${latest#rust-v}
+            else
+                note="GitHub API query failed"
+            fi
+            ;;
+        json-version)
+            if body=$(curl -fsS --max-time "$TIMEOUT" "$target" 2>/dev/null); then
+                latest=$(printf '%s' "$body" | python3 -c \
+                    'import json,sys
+try:
+    print(json.load(sys.stdin).get("version", ""))
+except Exception:
+    pass' 2>/dev/null || true)
+            else
+                note="JSON release query failed"
             fi
             ;;
         *)

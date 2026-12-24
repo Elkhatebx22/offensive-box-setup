@@ -552,6 +552,8 @@ source "$LIB_DIR/display-manager.sh"
 source "$LIB_DIR/systemd-user.sh"
 # shellcheck source=tools.sh
 source "$LIB_DIR/tools.sh"
+# shellcheck source=local-apps.sh
+source "$LIB_DIR/local-apps.sh"
 # shellcheck source=pentest.sh
 source "$LIB_DIR/pentest.sh"
 # shellcheck source=pentest-install.sh

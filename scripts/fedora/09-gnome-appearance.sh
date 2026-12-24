@@ -110,7 +110,7 @@ main() {
     favorite_apps+=" 'com.ticktick.TickTick.desktop', 'org.telegram.desktop.desktop', 'discord.desktop',"
     favorite_apps+=" 'com.spotify.Client.desktop', 'com.notion.app.desktop.notion.desktop',"
     favorite_apps+=" 'net.xmind.XMind.desktop', 'md.obsidian.Obsidian.desktop',"
-    favorite_apps+=" 'com.microsoft.VSCode.desktop', 'antigravity-app.desktop', 't3code.desktop',"
+    favorite_apps+=" 'com.microsoft.VSCode.desktop',"
     favorite_apps+=" 'com.termius.Termius.desktop', 'org.gnome.Ptyxis.desktop',"
     favorite_apps+=" 'install4j_1m3xy4z-BurpSuite.desktop', 'org.mozilla.firefox.desktop',"
     favorite_apps+=" 'com.brave.Browser.desktop']"

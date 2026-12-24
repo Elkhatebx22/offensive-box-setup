@@ -14,7 +14,8 @@ usage() {
 Usage: sudo $0 [--flatpak] [--dry-run]
   --flatpak   Also install optional system Flatpak apps from the [flatpak]
               section of manifests/fedora-user-apps.ini (Brave, Obsidian, Spotify,
-              Notion, TickTick, Xmind, FDM, Termius, Outline client, OBS).
+              Notion, TickTick, Xmind, FDM, Termius, Outline client, Trayscale,
+              OBS).
   --dry-run   Show what would be done without changing the system.
 EOF
 }
