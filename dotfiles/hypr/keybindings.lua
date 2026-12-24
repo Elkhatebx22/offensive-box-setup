@@ -35,10 +35,10 @@ hl.bind("SUPER + SHIFT + D", hl.dsp.layout("removemaster")) -- DWM: incnmaster -
 -- ── Floating, Fullscreen & Quit ──
 hl.bind("SUPER + SHIFT + Q",          hl.dsp.window.close()) -- DWM: killclient
 hl.bind("SUPER + SHIFT + T",          hl.dsp.window.float({ action = "toggle" })) -- DWM: setlayout tiling (toggle back from float)
-hl.bind("SUPER + F",                  hl.dsp.window.fullscreen({ mode = "maximized" })) -- fullscreen, keeps DMS bar
+hl.bind("SUPER + F",                  hl.dsp.window.fullscreen({ mode = "fullscreen" })) -- actual fullscreen, covers bar/dock
 hl.bind("SUPER + SHIFT + R",          hl.dsp.exec_cmd("hyprctl reload")) -- DWM: self_restart
 hl.bind("SUPER + CTRL + SHIFT + W",   hl.dsp.exec_cmd("hyprctl dispatch exit")) -- DWM: quit
--- hl.bind("SUPER + SHIFT + B",          hl.dsp.exec_cmd("killall -SIGUSR1 waybar")) -- DWM: togglebar
+hl.bind("SUPER + SHIFT + B",          hl.dsp.exec_cmd('bash "$HOME/.config/hypr/scripts/desktop-mode.sh" toggle'), { description = "Toggle desktop overlays (bar/dock/corners)" }) -- DWM: togglebar
 hl.bind("SUPER + Space",              hl.dsp.exec_cmd("hyprctl switchxkblayout all next"))
 -- hl.bind("SUPER + Space", 	         hl.dsp.exec_cmd("hyprctl switchxkblayout all next && dms run --reload"))
 -- hl.bind("SUPER + Space", hl.dsp.exec_cmd("hyprctl switchxkblayout ite-tech.-inc.-ite-device(8910)-keyboard next"))
@@ -72,6 +72,50 @@ hl.bind("SUPER + SHIFT + Period", hl.dsp.window.move({ monitor = "r" })) -- DWM:
 -- ── Scratchpad ──
 hl.bind("SUPER + S",         hl.dsp.workspace.toggle_special("magic"))
 hl.bind("SUPER + SHIFT + S", hl.dsp.window.move({ workspace = "special:magic" }))
+
+-- ── Minimize (Hyprland has no native minimize; park windows on a special workspace) ──
+local function is_minimized(window)
+    for _, tag in ipairs(window.tags) do
+        if tag == "minimized" then
+            return true
+        end
+    end
+    return false
+end
+
+local function restore_minimized_windows()
+    local target = hl.get_active_workspace()
+    local special = hl.get_workspace("special:minimized")
+    if not target or not special then
+        return
+    end
+    local restored = {}
+    for _, window in ipairs(special:get_windows()) do
+        if is_minimized(window) then
+            hl.dispatch(hl.dsp.window.move({ workspace = target, window = window, follow = false }))
+            hl.dispatch(hl.dsp.window.clear_tags({ window = window }))
+            restored[#restored + 1] = window
+        end
+    end
+    if restored[1] then
+        hl.dispatch(hl.dsp.focus({ window = restored[1] }))
+    end
+end
+
+hl.bind("SUPER + M", function()
+    local active = hl.get_active_window()
+    if active and not is_minimized(active) then
+        hl.dispatch(hl.dsp.window.tag({ tag = "minimized", window = active }))
+        hl.dispatch(hl.dsp.window.move({ workspace = "special:minimized", follow = false }))
+    else
+        restore_minimized_windows()
+    end
+    return { ok = true }
+end, { description = "Minimize active window (restore minimized if none active)" })
+hl.bind("SUPER + SHIFT + M", function()
+    restore_minimized_windows()
+    return { ok = true }
+end, { description = "Restore all minimized windows" })
 
 -- ── Mouse ──
 hl.bind("SUPER + mouse_down", hl.dsp.focus({ workspace = "e-1" }))

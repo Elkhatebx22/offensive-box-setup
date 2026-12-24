@@ -70,6 +70,7 @@ main() {
     info "Press Super+V to open clipboard history (GNOME notifications: Super+M)."
     info "Mark sensitive entries as passwords with Ctrl+Alt+S inside GPaste."
     info "CLI: gpaste-client history | gpaste-client get 0"
+    info "GNOME shortcuts guide: docs/gnome-shortcuts.md"
 }
 
 main "$@"

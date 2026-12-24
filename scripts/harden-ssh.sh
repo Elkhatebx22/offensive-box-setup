@@ -4,7 +4,7 @@
 # Idempotent remediation for the security audit findings:
 #   - SSH/Tailscale access: Tailscale SSH (recommended) or key-only OpenSSH
 #   - Firewall: ssh allowed only on tailscale0, optional LAN high-port tightening
-#   - sysctl hardening (kptr_restrict etc.)
+#   - sysctl hardening (kptr_restrict, rp_filter=2 loose mode, etc.)
 #   - Patches + automatic DNF5 security updates
 #   - Verification summary, root-only checks, ACL instructions
 #
@@ -266,6 +266,76 @@ ts_ssh_enabled() {
   tailscale debug prefs 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); raise SystemExit(0 if d.get("RunSSH") is True else 1)' 2>/dev/null
 }
 
+ts_ssh_policy_mode() {
+  tailscale debug netmap 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+rules = ((data.get("SSHPolicy") or {}).get("rules") or [])
+if not rules:
+    print("none")
+    raise SystemExit(0)
+modes = set()
+for rule in rules:
+    action = (rule or {}).get("action") or {}
+    if action.get("reject"):
+        modes.add("reject")
+    elif action.get("accept"):
+        modes.add("accept")
+    elif action.get("holdAndDelegate"):
+        modes.add("check")
+if "check" in modes:
+    print("check")
+elif "accept" in modes:
+    print("accept")
+elif "reject" in modes:
+    print("reject")
+else:
+    print("unknown")
+' 2>/dev/null || true
+}
+
+ts_health_warnings() {
+  tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for warning in data.get("Health") or []:
+    if isinstance(warning, str) and warning.strip():
+        print(warning.strip())
+' 2>/dev/null || true
+}
+
+report_tailscale_ssh_status() {
+  if ts_ssh_enabled 2>/dev/null; then
+    local policy
+    info "Tailscale SSH: enabled (RunSSH=true)"
+    policy="$(ts_ssh_policy_mode || true)"
+    case "$policy" in
+      accept) info "Tailscale SSH policy: accept (no browser re-authentication required)" ;;
+      check) info "Tailscale SSH policy: check (browser re-authentication required; change the tailnet ACL ssh action from check to accept)" ;;
+      none) info "Tailscale SSH policy: no SSH rule in tailnet ACL (SSH access denied)" ;;
+      reject) info "Tailscale SSH policy: reject" ;;
+      *) info "Tailscale SSH policy: unknown/unavailable" ;;
+    esac
+  else
+    info "Tailscale SSH: disabled (RunSSH=false)"
+  fi
+}
+
+report_tailscale_health() {
+  local warning
+  while IFS= read -r warning; do
+    [[ -n "$warning" ]] || continue
+    info "Tailscale health: ${warning}"
+  done < <(ts_health_warnings)
+}
+
 valid_authorized_key() {
   [[ -s "$AUTH_KEYS" ]] && grep -Eq '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-(ssh-ed25519|ecdsa-sha2-))[[:space:]]' "$AUTH_KEYS"
 }
@@ -394,6 +464,8 @@ fs.protected_symlinks = 1
 fs.protected_fifos = 1
 fs.protected_regular = 1
 net.ipv4.ip_forward = 0
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
 net.ipv6.conf.all.forwarding = 0
 EOF
   then
@@ -404,7 +476,9 @@ EOF
   local kptr
   kptr="$(sysctl -n kernel.kptr_restrict 2>/dev/null || true)"
   [[ "$kptr" == "1" ]] || { warn "kernel.kptr_restrict is '${kptr}', expected 1"; return 1; }
-  info "sysctl applied: kernel.kptr_restrict=${kptr}."
+  rp_filter="$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || true)"
+  [[ "$rp_filter" == "2" ]] || { warn "net.ipv4.conf.all.rp_filter is '${rp_filter}', expected 2"; return 1; }
+  info "sysctl applied: kernel.kptr_restrict=${kptr}, net.ipv4.conf.all.rp_filter=${rp_filter}."
   return 0
 }
 
@@ -541,10 +615,16 @@ mode_tailscale_ssh() {
   fi
   ts_ssh_enabled || { warn "RunSSH is still false; check 'tailscale status'"; return 1; }
   info "Tailscale SSH enabled on this node (RunSSH=true)."
+  local policy
+  policy="$(ts_ssh_policy_mode || true)"
+  if [[ "$policy" == "check" ]]; then
+    warn "Tailnet SSH policy is currently check mode; phone login will require browser re-authentication until the ACL action is changed to accept."
+  fi
 
   cat <<EOF
 
-REQUIRED - Tailscale admin console -> Access controls -> merge into policy JSON:
+REQUIRED - Tailscale admin console -> Access controls -> merge into policy JSON
+(replace any existing check-mode SSH rule; check takes precedence over accept):
 
   "ssh": [
     {
@@ -593,14 +673,12 @@ print_summary() {
   info "Summary"
   info "Target user: ${USER_NAME} (${USER_HOME}); tailnet host: ${TAILNET_HOST}"
   info "sshd: active=$(systemctl is-active sshd 2>&1 || true) enabled=$(systemctl is-enabled sshd 2>&1 || true)"
-  if ts_ssh_enabled 2>/dev/null; then
-    info "Tailscale SSH: ENABLED (RunSSH=true)"
-  else
-    info "Tailscale SSH: disabled (RunSSH=false)"
-  fi
+  report_tailscale_ssh_status
+  report_tailscale_health
   info "firewalld: active=$(systemctl is-active firewalld 2>&1 || true) enabled=$(systemctl is-enabled firewalld 2>&1 || true)"
   info "auditd: active=$(systemctl is-active auditd 2>&1 || true) enabled=$(systemctl is-enabled auditd 2>&1 || true)"
   info "sysctl kernel.kptr_restrict=$(sysctl -n kernel.kptr_restrict 2>/dev/null || echo unknown)"
+  info "sysctl net.ipv4.conf.all.rp_filter=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo unknown)"
   info "dnf5-automatic.timer: active=$(systemctl is-active dnf5-automatic.timer 2>&1 || true) enabled=$(systemctl is-enabled dnf5-automatic.timer 2>&1 || true)"
   if (( REBOOT_NEEDED == 1 )); then
     info "REBOOT NEEDED: ${REBOOT_REASON}"
@@ -728,15 +806,12 @@ mode_status() {
     info "Run with sudo to read effective sshd settings (config is root-only)."
   fi
   if command -v tailscale >/dev/null 2>&1; then
-    if ts_ssh_enabled; then
-      info "Tailscale SSH: enabled (RunSSH=true)"
-    else
-      info "Tailscale SSH: disabled (RunSSH=false)"
-    fi
+    report_tailscale_ssh_status
     local ts_line
     ts_line="$(tailscale status --self=true --peers=false 2>/dev/null | head -n 1 || true)"
     [[ -n "$ts_line" ]] || ts_line="unavailable"
     info "Tailnet: ${ts_line}"
+    report_tailscale_health
   fi
   info "firewalld: active=$(systemctl is-active firewalld 2>&1 || true) enabled=$(systemctl is-enabled firewalld 2>&1 || true)"
   if command -v firewall-cmd >/dev/null 2>&1; then
@@ -757,6 +832,7 @@ mode_status() {
   fi
   info "auditd: active=$(systemctl is-active auditd 2>&1 || true) enabled=$(systemctl is-enabled auditd 2>&1 || true)"
   info "sysctl kernel.kptr_restrict=$(sysctl -n kernel.kptr_restrict 2>/dev/null || echo unknown)"
+  info "sysctl net.ipv4.conf.all.rp_filter=$(sysctl -n net.ipv4.conf.all.rp_filter 2>/dev/null || echo unknown)"
   info "dnf5-automatic.timer: active=$(systemctl is-active dnf5-automatic.timer 2>&1 || true) enabled=$(systemctl is-enabled dnf5-automatic.timer 2>&1 || true)"
   local upd_out upd_rc upd_count
   if upd_out="$(timeout 25 dnf -q check-update 2>/dev/null)"; then

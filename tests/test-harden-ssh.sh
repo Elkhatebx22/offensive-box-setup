@@ -96,8 +96,17 @@ if [[ ${STUB_TAILSCALE_JSON_FAIL:-0} == 1 && " $* " == *" status --json "* ]]; t
   exit 1
 fi
 case " $* " in
-  *" status --json "*) printf '{"Self":{"DNSName":"demo-node.tailnet.ts.net."}}\n' ;;
+  *" status --json "*)
+    printf '{"Self":{"DNSName":"demo-node.tailnet.ts.net."},"Health":["SELinux is enabled; Tailscale SSH may not work. See https://tailscale.com/s/ssh-selinux"]}\n'
+    ;;
   *" debug prefs "*) printf '{"RunSSH":true}\n' ;;
+  *" debug netmap "*)
+    case "${STUB_TAILSCALE_POLICY:-accept}" in
+      check) printf '{"SSHPolicy":{"rules":[{"action":{"holdAndDelegate":"https://unused/machine/ssh/action/$SRC_NODE_ID"}}]}}\n' ;;
+      none) printf '{"SSHPolicy":{"rules":[]}}\n' ;;
+      *) printf '{"SSHPolicy":{"rules":[{"action":{"accept":true}}]}}\n' ;;
+    esac
+    ;;
   *" status --self=true --peers=false "*) printf '100.64.0.1  demo-node  user@  linux  -\n' ;;
   *) exit 1 ;;
 esac
@@ -134,7 +143,10 @@ printf 'Enforcing\n'
 EOF
 cat > "$STUB_BIN/sysctl" <<'EOF'
 #!/usr/bin/env bash
-printf '1\n'
+case " $* " in
+  *" net.ipv4.conf.all.rp_filter "*) printf '2\n' ;;
+  *) printf '1\n' ;;
+esac
 EOF
 cat > "$STUB_BIN/dnf" <<'EOF'
 #!/usr/bin/env bash
@@ -151,6 +163,14 @@ check_contains "status resolves explicit target user" "$status_out" "Target user
 check_contains "status uses tailscale Self.DNSName with trailing dot stripped" "$status_out" "tailnet host: demo-node.tailnet.ts.net"
 check_contains "status reports tailscale zone ssh enabled" "$status_out" "SSH service in tailscale zone: yes"
 check_contains "status reports public zone ssh disabled" "$status_out" "SSH service in public zone: no/unknown"
+check_contains "status reports rp_filter loose mode" "$status_out" "sysctl net.ipv4.conf.all.rp_filter=2"
+check_contains "status reports accept-mode Tailscale SSH policy" "$status_out" "Tailscale SSH policy: accept"
+check_contains "status reports Tailscale health warnings" "$status_out" "Tailscale health: SELinux is enabled; Tailscale SSH may not work."
+
+check_out="$(PATH="$STUB_BIN:$PATH" STUB_TAILSCALE_POLICY=check "$SCRIPT" --user "$(id -un)" status)"
+check_contains "status flags check-mode Tailscale SSH policy" "$check_out" "Tailscale SSH policy: check"
+none_out="$(PATH="$STUB_BIN:$PATH" STUB_TAILSCALE_POLICY=none "$SCRIPT" --user "$(id -un)" status)"
+check_contains "status flags missing Tailscale SSH rule" "$none_out" "Tailscale SSH policy: no SSH rule"
 
 fallback_out="$(PATH="$STUB_BIN:$PATH" STUB_TAILSCALE_JSON_FAIL=1 "$SCRIPT" status)"
 check_contains "status falls back to hostname -f when tailscale JSON fails" "$fallback_out" "tailnet host: fallback-host.example.test"

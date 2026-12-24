@@ -5,7 +5,7 @@ SHELL := /bin/bash
 REPO_ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 BASH_SCRIPTS := $(shell cd "$(REPO_ROOT)" && find . -path ./.git -prune -o -path ./logs -prune -o -type f -name '*.sh' -print | sed 's|^\./||' | LC_ALL=C sort)
 
-.PHONY: help check syntax shellcheck lint test test-libs test-vps test-dashboard test-router test-prune test-harden-ssh test-audit-apps parity install-hooks prune-logs
+.PHONY: help check syntax shellcheck lint test test-libs test-vps test-dashboard test-router test-prune test-harden-ssh test-audit-apps test-fedora-flow parity install-hooks prune-logs
 
 help:
 	@printf '%s\n' \
@@ -32,7 +32,7 @@ shellcheck:
 
 lint: syntax shellcheck
 
-test: test-libs test-vps test-dashboard test-router test-prune test-harden-ssh test-audit-apps
+test: test-libs test-vps test-dashboard test-router test-prune test-harden-ssh test-audit-apps test-fedora-flow
 
 test-libs:
 	bash tests/test-libs.sh
@@ -54,6 +54,9 @@ test-harden-ssh:
 
 test-audit-apps:
 	bash tests/test-audit-apps.sh
+
+test-fedora-flow:
+	bash tests/test-fedora-flow.sh
 
 parity:
 	./scripts/check-parity.sh

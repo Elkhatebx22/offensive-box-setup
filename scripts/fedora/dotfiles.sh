@@ -11,6 +11,8 @@
 #  - modified destinations are preserved once a backup exists; pass
 #    --force-dotfiles to overwrite them
 #  - /home/memo paths inside the dotfiles are rewritten to your $HOME
+#  - applies the clean DMS desktop defaults (hide bar/dock/screen corners,
+#    borderless gap-free layout); SUPER+SHIFT+B toggles overlays on demand
 #
 #  Usage: ./scripts/fedora/dotfiles.sh [--dry-run] [--force-dotfiles]
 #         (do NOT run with sudo)
@@ -56,6 +58,11 @@ Sets the Hyprland/DMS wallpaper to ~/.config/hypr/background.jpg:
 The shared kitty config (Arabic/bidi + shortcuts) is left untouched.
 The GNOME wallpaper (dotfiles/background.jpg) is installed by
 scripts/fedora/09-gnome-appearance.sh.
+
+DMS desktop overlays:
+  - applies clean defaults from dotfiles/hypr/scripts/desktop-mode.sh:
+    bar/dock/screen corners hidden and 0 gaps/border/radius;
+  - SUPER+SHIFT+B toggles bar/dock/corners on and off.
 EOF
 }
 
@@ -190,6 +197,25 @@ PY
     ok "Configured DMS wallpaper: $wallpaper (${session_file})"
 }
 
+configure_dms_clean_desktop() {
+    local script="$DOTFILES_DIR/hypr/scripts/desktop-mode.sh"
+    local settings="$TARGET_HOME/.config/dms/settings.json"
+    if [[ ! -f $script ]]; then
+        warn "desktop-mode.sh not found — skipping clean DMS desktop setup."
+        return 0
+    fi
+    if (( DRY_RUN )); then
+        info "[dry-run] would hide DMS bar/dock/screen-corners and set 0 gaps/border/radius"
+        _log_write "DRYRUN apply clean DMS desktop settings"
+        return 0
+    fi
+    if DMS_SETTINGS_FILE="$settings" bash "$script" clean; then
+        ok "Applied clean DMS desktop settings (bar/dock/corners hidden; SUPER+SHIFT+B toggles overlays)."
+    else
+        warn "Could not fully apply clean DMS desktop settings; run: bash \"$TARGET_HOME/.config/hypr/scripts/desktop-mode.sh\" clean"
+    fi
+}
+
 configure_dfiles() {
     if ! command -v dfiles >/dev/null 2>&1; then
         warn "dfiles not found — skipping Dux Files desktop integration."
@@ -258,4 +284,7 @@ configure_dfiles
 
 step "Hyprland / DMS wallpaper"
 set_hyprland_wallpaper
+
+step "DMS clean desktop"
+configure_dms_clean_desktop
 info "Log: $CURRENT_LOG"

@@ -295,15 +295,15 @@ action_system_update_apply() {
 action_fedora_preview() {
     require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
     ui_begin_action "Preview Fedora desktop setup (no changes)"
-    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --dry-run
+    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --dry-run --update --yes
     pause_return
 }
 
 action_fedora_apply() {
     require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
-    ui_begin_action "Install or repair the Fedora desktop setup"
-    ui_note "Updates Fedora, installs the GNOME desktop setup and apps, saves a log, and verifies the result."
-    if ! confirm_action "Install or repair the Fedora desktop setup now?"; then
+    ui_begin_action "Guided Fedora desktop setup"
+    ui_note "Scans installed desktops and launchers, asks update/repo-refresh mode, lets you choose GNOME, Hyprland/DMS, both, or customize stages, shows the plan, then asks before each stage."
+    if ! confirm_action "Open the guided Fedora desktop setup now?"; then
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
@@ -312,18 +312,38 @@ action_fedora_apply() {
     pause_return
 }
 
+action_fedora_gnome_preview() {
+    require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
+    ui_begin_action "Preview GNOME desktop setup (no changes)"
+    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --dry-run --gnome --update --yes
+    pause_return
+}
+
+action_fedora_gnome_apply() {
+    require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
+    ui_begin_action "Install or repair the GNOME desktop setup"
+    ui_note "Runs the GNOME + apps path; the installer still asks update mode, previews stages, and asks before each stage."
+    if ! confirm_action "Install or repair the GNOME desktop setup now?"; then
+        DASHBOARD_NOTICE="Cancelled: no changes were made."
+        return 0
+    fi
+    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --gnome
+    NEED_RESCAN=1
+    pause_return
+}
+
 action_hyprland_preview() {
     require_script "$INSTALL_HYPRLAND_SCRIPT" "Hyprland installer" || return 0
-    ui_begin_action "Preview Hyprland / DMS add-on (no changes)"
-    run_cmd_interactive bash "$INSTALL_HYPRLAND_SCRIPT" --dry-run
+    ui_begin_action "Preview Hyprland / DMS setup (no changes)"
+    run_cmd_interactive bash "$INSTALL_HYPRLAND_SCRIPT" --dry-run --update --yes
     pause_return
 }
 
 action_hyprland_apply() {
     require_script "$INSTALL_HYPRLAND_SCRIPT" "Hyprland installer" || return 0
-    ui_begin_action "Install or repair the Hyprland / DMS add-on"
-    ui_note "Installs Hyprland beside GNOME and switches the login screen manager to greetd by default. Other options: --nvidia, --sddm, --no-greeter."
-    if ! confirm_action "Install or repair the Hyprland / DMS add-on now?"; then
+    ui_begin_action "Install or repair the Hyprland / DMS desktop"
+    ui_note "Installs Hyprland + DMS with the shared repos/shell stages, optional dotfiles, and greetd/SDDM login setup (GNOME is optional). The installer asks update mode, previews the plan, and asks before each stage."
+    if ! confirm_action "Install or repair the Hyprland / DMS desktop now?"; then
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
@@ -722,18 +742,42 @@ submenu_system_update() {
     done
 }
 
-submenu_fedora_base() {
+submenu_fedora_setup() {
+    local mode=${DETECT_DESKTOP_MODE:-none}
+    local detected
+    detected=$(detect_desktop_summary)
     while true; do
         draw_dashboard_page
-        if ! ui_menu_select "Fedora desktop setup (GNOME)" \
-            "Preview desktop setup|Show every step without changing anything (includes updates)" \
-            "Install or repair desktop setup|Confirm first; updates, installs apps, saves logs, and verifies" \
+        if ! ui_menu_select "Fedora desktop setup · ${detected}" \
+            "Guided smart setup / update|Confirm first; scans desktops & asks GNOME/Hyprland, update mode, stages" \
+            "Preview guided setup (no changes)|Show what the smart installer would do; changes nothing" \
+            "GNOME desktop + apps|Preview or install/repair the GNOME path (${mode})" \
+            "Hyprland / DMS desktop|Verify, preview, or install/repair Hyprland/DMS (${mode})" \
             "$UI_BACK_LABEL|Return to main menu"; then
             return 0
         fi
         case $MENU_SELECTION in
-            0) action_fedora_preview ;;
-            1) action_fedora_apply ;;
+            0) action_fedora_apply ;;
+            1) action_fedora_preview ;;
+            2) submenu_fedora_base ;;
+            3) submenu_hyprland ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+submenu_fedora_base() {
+    while true; do
+        draw_dashboard_page
+        if ! ui_menu_select "GNOME desktop setup" \
+            "Preview GNOME setup|Show every GNOME stage without changing anything (includes updates)" \
+            "Install or repair GNOME setup|Confirm first; asks update mode, previews, and asks before each stage" \
+            "$UI_BACK_LABEL|Return to desktop setup"; then
+            return 0
+        fi
+        case $MENU_SELECTION in
+            0) action_fedora_gnome_preview ;;
+            1) action_fedora_gnome_apply ;;
             *) return 0 ;;
         esac
     done
@@ -742,11 +786,11 @@ submenu_fedora_base() {
 submenu_hyprland() {
     while true; do
         draw_dashboard_page
-        if ! ui_menu_select "Hyprland / DMS desktop add-on" \
-            "Verify Hyprland / DMS|Check the add-on and save a report" \
-            "Preview add-on install|Show every step without changing anything" \
-            "Install or repair add-on|Confirm first; installs beside GNOME and changes the login screen" \
-            "$UI_BACK_LABEL|Return to main menu"; then
+        if ! ui_menu_select "Hyprland / DMS desktop" \
+            "Verify Hyprland / DMS|Check the setup and save a report" \
+            "Preview Hyprland / DMS setup|Show every stage without changing anything (includes updates)" \
+            "Install or repair Hyprland / DMS|Confirm first; asks update mode, login manager, stages, and dotfiles" \
+            "$UI_BACK_LABEL|Return to desktop setup"; then
             return 0
         fi
         case $MENU_SELECTION in
@@ -859,30 +903,21 @@ main() {
         draw_dashboard_page
         case $TARGET in
             fedora)
+                build_fedora_main_menu
                 if ! ui_menu_select "Main menu · Fedora workstation" \
-                    "Checks & verification|Verify the setup, view reports, check versions, refresh status" \
-                    "Logs & cleanup|Read recent logs and delete old logs" \
-                    "System updates|Preview or install Fedora package updates" \
-                    "Fedora desktop setup|Preview or install/repair the GNOME desktop (includes updates)" \
-                    "Hyprland / DMS add-on|Verify, preview, or install the desktop add-on" \
-                    "Security / pentest tools|Install tools, wordlists, Burp Suite, and Caido" \
-                    "SSH / remote login security|Check or change remote login with Tailscale or OpenSSH" \
-                    "Connect to a VPS over SSH|Check or update a remote Debian/Ubuntu server" \
-                    "Refresh status|Check this computer again; changes nothing" \
-                    "Exit|Close the dashboard"; then
+                    "${DASH_MENU_LABELS[@]}"; then
                     leave_dashboard
                     return 0
                 fi
-                case $MENU_SELECTION in
-                    0) submenu_checks ;;
-                    1) submenu_logs ;;
-                    2) submenu_system_update ;;
-                    3) submenu_fedora_base ;;
-                    4) submenu_hyprland ;;
-                    5) submenu_pentest ;;
-                    6) submenu_harden_ssh ;;
-                    7) action_remote_vps_connect ;;
-                    8) NEED_RESCAN=1 ;;
+                case ${DASH_MENU_ACTIONS[$MENU_SELECTION]:-exit} in
+                    checks) submenu_checks ;;
+                    logs) submenu_logs ;;
+                    system_update) submenu_system_update ;;
+                    desktop_setup) submenu_fedora_setup ;;
+                    pentest) submenu_pentest ;;
+                    harden_ssh) submenu_harden_ssh ;;
+                    remote_vps) action_remote_vps_connect ;;
+                    refresh) NEED_RESCAN=1 ;;
                     *)
                         leave_dashboard
                         return 0

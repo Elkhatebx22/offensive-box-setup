@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  hyprland-dms.sh  (Hyprland add-on)
+#  hyprland-dms.sh  (Hyprland/DMS stage)
 #  Fedora 45 — COPRs + Hyprland/DMS desktop stack + greetd/SDDM login setup
 #
-#  Run this on top of the GNOME workstation base (scripts/install-fedora.sh).
-#  It prepares Hyprland + DMS beside GNOME; base packages (repos/media, apps,
-#  fonts, dev, KVM, system utilities, services) are owned by the GNOME edition
-#  and are NOT repeated here.
+#  Runs standalone or beside an existing GNOME workstation. GNOME is optional.
+#  The smart installers include the shared repos/media + shell (zsh/kitty)
+#  stages needed by Hyprland; running this stage directly requires those
+#  shared prerequisites to be installed already (or via install-hyprland.sh).
 #
 #  Defaults:
 #    * Enables COPRs: lionheartp/Hyprland, duxlabs/dms-git, duxlabs/dux-repo
@@ -40,8 +40,12 @@ Options:
   --dry-run              Show what would be done without changing the system.
   -h, --help             Show this help.
 
-Prerequisite: run the GNOME workstation base first (from the repo root):
-  sudo ./scripts/install-fedora.sh
+Related stages (usually run automatically by the smart installers):
+  scripts/fedora/01-repos-media.sh   RPM Fusion + media codecs
+  scripts/fedora/10-zsh.sh           zsh + kitty nightly (needed by Hyprland)
+  scripts/fedora/dotfiles.sh         optional Hyprland dotfiles (no sudo)
+Or run the full smart path:
+  sudo ./scripts/install-hyprland.sh
 EOF
 }
 
@@ -77,7 +81,7 @@ enable_repos() {
 }
 
 main() {
-    stage_init "Hyprland add-on (hyprland-dms) — COPRs + Hyprland/DMS + login setup"
+    stage_init "Hyprland/DMS stage — COPRs + Hyprland/DMS + login setup"
     require_network
     detect_target_user
 
@@ -135,7 +139,7 @@ main() {
     run systemctl set-default graphical.target
 
     # ------------------------------------------------- user services
-    step "User services (dms + dfiles for Hyprland only + dsearch — enabled before first login)"
+    step "User services (DMS/dfiles/hypridle for Hyprland + dsearch/oo7 — enabled before first login)"
 
     # DMS must only start with a Hyprland session, never with GNOME (which uses
     # graphical-session.target too). Hyprland's launcher starts
@@ -152,6 +156,9 @@ main() {
             "10-hyprland-session.conf" \
             "[Unit]
 Wants=hyprland-session.target"
+        # Let systemd start XDG autostart entries in Hyprland sessions instead
+        # of DMS spawning them itself (matches `dms autostart fix`).
+        enable_user_unit xdg-desktop-autostart.target hyprland-session.target
     else
         warn "Cannot enable dms.service (home or unit missing)."
     fi
@@ -161,6 +168,47 @@ Wants=hyprland-session.target"
         warn "Cannot enable dfiles.service (unit missing)."
     fi
     enable_user_unit dsearch.service default.target
+
+    # Fedora 45 Secret Service (oo7): enabled for all graphical sessions;
+    # legacy gnome-keyring is not installed. oo7 mlockall()s its whole address
+    # space; glibc per-thread malloc arenas add ~64M of PROT_NONE mappings each.
+    # Single arena keeps VmSize (~34M) within the 64M memlock limit.
+    if [[ -f /usr/lib/systemd/user/oo7-daemon.service ]]; then
+        enable_user_unit oo7-daemon.service default.target
+        write_user_dropin "oo7-daemon.service" "10-memlock.conf" \
+            "[Service]
+LimitMEMLOCK=64M
+Environment=MALLOC_ARENA_MAX=1"
+        # user@.service caps the user manager's hard memlock limit (8M by
+        # default), so the oo7 unit limit only takes effect after raising it
+        # for the user manager as well. Takes effect on next login/reboot.
+        write_file_backup /etc/systemd/system/user@.service.d/10-memlock.conf <<'EOF'
+[Service]
+LimitMEMLOCK=64M
+EOF
+        run systemctl daemon-reload
+    else
+        warn "Cannot enable oo7-daemon.service (unit missing)."
+    fi
+
+    # hypridle locks via DMS after 5 min idle and blanks the output after 6 min.
+    if [[ -f /usr/lib/systemd/user/hypridle.service ]]; then
+        if [[ -f $ROOT_DIR/dotfiles/hypr/hypridle.conf \
+            && ! -e "$TARGET_HOME/.config/hypr/hypridle.conf" \
+            && ! -L "$TARGET_HOME/.config/hypr/hypridle.conf" ]]; then
+            if (( DRY_RUN )); then
+                info "[dry-run] would install default hypridle config: $TARGET_HOME/.config/hypr/hypridle.conf"
+            else
+                ensure_owned_dir "$TARGET_HOME/.config/hypr"
+                install_user_from_stdin "$TARGET_HOME/.config/hypr/hypridle.conf" 0644 \
+                    < "$ROOT_DIR/dotfiles/hypr/hypridle.conf"
+                ok "Installed default hypridle config: $TARGET_HOME/.config/hypr/hypridle.conf"
+            fi
+        fi
+        enable_user_unit hypridle.service hyprland-session.target
+    else
+        warn "Cannot enable hypridle.service (unit missing)."
+    fi
 
     # ------------------------------------------------------ user groups
     step "User groups (input / greeter)"
@@ -179,11 +227,10 @@ Wants=hyprland-session.target"
     echo "  5) Final checks:                              sudo ./scripts/fedora/verify-hyprland.sh"
     echo
     info "Notes:"
-    info "  - GNOME base packages (media, apps, fonts, dev, KVM, system) stay in the GNOME base setup."
+    info "  - Shared media/shell stages are part of the smart Hyprland path; GNOME-only apps are skipped."
     info "  - SDDM stays installed as a fallback (switch anytime with scripts/fedora/switch-login.sh)."
-    info "  - sshd is installed by the GNOME base but NOT enabled (enable with: systemctl enable --now sshd)."
-    info "  - Your existing GNOME session stays available at the login screen."
-    stage_done "Hyprland add-on complete"
+    info "  - If GNOME is installed, your GNOME session stays available at the login screen."
+    stage_done "Hyprland/DMS stage complete"
 }
 
 main "$@"

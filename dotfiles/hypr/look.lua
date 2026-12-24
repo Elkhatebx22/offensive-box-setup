@@ -4,8 +4,8 @@
 
 hl.config({
     general = {
-        gaps_in = 0,
-        gaps_out = 0,
+        gaps_in = 4,
+        gaps_out = 4,
         border_size = 2,
         resize_on_border = false,
         allow_tearing = false,
@@ -74,10 +74,10 @@ hl.config({
     },
 })
 
--- Opacity
-hl.window_rule({ match = { class = "^(kitty)$" },  opacity = "0.85 0.85" })
-hl.window_rule({ match = { class = "^(thunar)$" }, opacity = "0.85 0.85" })
-hl.window_rule({ match = { class = "^(dev\\.duxlabs\\.files)$" }, opacity = "0.85 0.85" })
+-- Opacity (opaque so normal desktop windows look fullscreen, no wallpaper showing through)
+hl.window_rule({ match = { class = "^(kitty)$" },  opacity = "1.0 1.0" })
+hl.window_rule({ match = { class = "^(thunar)$" }, opacity = "1.0 1.0" })
+hl.window_rule({ match = { class = "^(dev\\.duxlabs\\.files)$" }, opacity = "1.0 1.0" })
 
 -- Blur
 --windowrulev2 = opacity 0.85 0.85, class:^(kitty)$

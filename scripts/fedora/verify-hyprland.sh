@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  verify-hyprland.sh  (Hyprland add-on)
-#  Verification for Hyprland/DMS prepared beside the GNOME workstation base.
+#  verify-hyprland.sh  (Hyprland/DMS stage)
+#  Verification for Hyprland/DMS (standalone or beside GNOME).
 #  GNOME base checks live in 99-verify.sh.
 #
 #  Usage: sudo ./scripts/fedora/verify-hyprland.sh [--dry-run]
@@ -43,24 +43,33 @@ user_default_fm_is_dfiles() {
 hypr_wallpaper_configured() {
     local home=$1
     local session_file="$home/.local/state/dms/session.json"
-    local wallpaper="$home/.config/hypr/background.jpg"
-    [[ -f $session_file && -f $wallpaper ]] || return 1
-    python3 - "$session_file" "$wallpaper" <<'PY'
+    [[ -f $session_file ]] || return 1
+    python3 - "$session_file" <<'PY'
 import json
+import os
 import sys
+
+
+def valid_path(value):
+    return (
+        isinstance(value, str)
+        and os.path.isabs(value)
+        and os.path.isfile(value)
+    )
+
 
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
         data = json.load(fh)
 except Exception:
     sys.exit(1)
-if not isinstance(data, dict) or data.get("wallpaperPath") != sys.argv[2]:
+if not isinstance(data, dict) or not valid_path(data.get("wallpaperPath")):
     sys.exit(1)
 if data.get("perMonitorWallpaper"):
     sys.exit(1)
-if data.get("perModeWallpaper") and (
-    data.get("wallpaperPathLight") != sys.argv[2]
-    or data.get("wallpaperPathDark") != sys.argv[2]
+if data.get("perModeWallpaper") and not (
+    valid_path(data.get("wallpaperPathLight"))
+    and valid_path(data.get("wallpaperPathDark"))
 ):
     sys.exit(1)
 sys.exit(0)
@@ -71,14 +80,14 @@ main() {
     # shellcheck disable=SC2034  # read by init_logging in lib/fedora/common.sh
     NO_SETUP_LOCK=1
     verify_init
-    stage_init "Hyprland/DMS add-on verification"
+    stage_init "Hyprland/DMS verification"
     detect_target_user
     local target_home="$TARGET_HOME"
 
-    step "System / GNOME base"
+    step "System / shared base (GNOME optional)"
     check "Fedora 45"                    bash -c 'grep -qE "^VERSION_ID=\"?45\"?$" /etc/os-release'
-    soft_check "GNOME Shell installed (base workstation)" rpm -q gnome-shell
-    soft_check "RPM Fusion nonfree enabled (GNOME base)" \
+    soft_check "GNOME Shell installed (optional)" rpm -q gnome-shell
+    soft_check "RPM Fusion nonfree enabled (shared media stage)" \
         repo_enabled rpmfusion-nonfree
     info "  GPU: $(gpu_summary)"
 
@@ -115,23 +124,39 @@ main() {
         soft_check "display-manager.service linked" test -L /etc/systemd/system/display-manager.service
     fi
 
-    step "User services (dms / dfiles / dsearch)"
+    step "User services (dms / dfiles / dsearch / oo7 / hypridle)"
     check "dms.service enabled via hyprland-session.target" \
         test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/dms.service"
     check "dms.service not enabled via graphical-session.target (GNOME-safe)" \
         test ! -e "$target_home/.config/systemd/user/graphical-session.target.wants/dms.service"
     check "dfiles.service enabled via hyprland-session.target" \
         test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/dfiles.service"
+    check "hypridle.service enabled via hyprland-session.target" \
+        test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/hypridle.service"
+    check "XDG autostart target enabled via hyprland-session.target" \
+        test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/xdg-desktop-autostart.target"
     check "UWSM bridge: wayland-wm@hyprland.desktop.service wants hyprland-session.target" \
         bash -c "grep -qs '^Wants=hyprland-session.target' '$target_home/.config/systemd/user/wayland-wm@hyprland.desktop.service.d/10-hyprland-session.conf'"
     check "dsearch.service enabled via default.target" \
         test -L "$target_home/.config/systemd/user/default.target.wants/dsearch.service"
+    check "oo7-daemon.service enabled via default.target (Secret Service)" \
+        test -L "$target_home/.config/systemd/user/default.target.wants/oo7-daemon.service"
+    soft_check "oo7-daemon user drop-in installs 64M memlock + single malloc arena" \
+        bash -c "grep -qs '^LimitMEMLOCK=64M$' '$target_home/.config/systemd/user/oo7-daemon.service.d/10-memlock.conf' && grep -qs '^Environment=MALLOC_ARENA_MAX=1$' '$target_home/.config/systemd/user/oo7-daemon.service.d/10-memlock.conf'"
+    soft_check "user@.service memlock drop-in installed (oo7)" \
+        bash -c "grep -qs '^LimitMEMLOCK=64M$' /etc/systemd/system/user@.service.d/10-memlock.conf"
+    soft_check "mako not installed (DMS owns notifications)" \
+        bash -c '! rpm -q mako >/dev/null 2>&1'
 
     step "Dotfiles / wallpaper (optional)"
-    soft_check "Hyprland dotfiles installed (background.jpg)" \
+    soft_check "Hyprland wallpaper asset installed (background.jpg)" \
         test -f "$target_home/.config/hypr/background.jpg"
     soft_check "Hyprland dotfiles use Dux Files (vars.lua)" \
         grep -qs '^fileManager[[:space:]]*=[[:space:]]*"dfiles"' "$target_home/.config/hypr/vars.lua"
+    soft_check "hypridle config installed" \
+        test -f "$target_home/.config/hypr/hypridle.conf"
+    soft_check "hypridle locks via DMS" \
+        grep -qs 'dms ipc call lock lock' "$target_home/.config/hypr/hypridle.conf"
     soft_check "Dux Files is default directory handler" \
         user_default_fm_is_dfiles
     soft_check "Dux Files portal file chooser configured for Hyprland" \
@@ -143,7 +168,7 @@ main() {
     step "User groups (add-on)"
     check "user ${TARGET_USER} in input"    user_in_group "$TARGET_USER" input
     check "user ${TARGET_USER} in greeter"  user_in_group "$TARGET_USER" greeter
-    soft_check "user ${TARGET_USER} in libvirt (GNOME base)" \
+    soft_check "user ${TARGET_USER} in libvirt (optional GNOME base)" \
         user_in_group "$TARGET_USER" libvirt
 
     step "GPU driver (optional)"
@@ -162,9 +187,9 @@ main() {
     echo
     banner "RESULT: PASS=${PASS}  FAIL=${FAIL}  WARN=${WARN_N}"
     info "Log: $CURRENT_LOG"
-    info "GNOME base checks: sudo $SCRIPTS_DIR/99-verify.sh"
+    info "Optional GNOME checks: sudo $SCRIPTS_DIR/99-verify.sh"
     if (( FAIL == 0 )); then
-        ok "Hyprland/DMS add-on checks out. GNOME remains available at the login screen."
+        ok "Hyprland/DMS checks out. GNOME (if installed) remains available at the login screen."
     else
         err "${FAIL} check(s) failed — see the lines marked ✗ above."
         exit 1

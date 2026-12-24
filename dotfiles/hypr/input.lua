@@ -19,7 +19,9 @@ hl.config({
     },
 
     cursor = {
-        no_hardware_cursors = 2,
+        -- Force software cursors: nouveau's legacy DRM cursor path on Kepler (GT 710)
+        -- re-imports the cursor buffer on every movement and makes it flicker/hide.
+        no_hardware_cursors = 1,
         enable_hyprcursor = true,
         warp_on_change_workspace = false,
         no_warps = true,

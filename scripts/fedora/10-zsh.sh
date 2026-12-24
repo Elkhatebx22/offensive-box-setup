@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  10-zsh.sh  (GNOME edition)
+#  10-zsh.sh  (shared Fedora stage — GNOME-optional)
 #  Installs zsh + fish-like inline autocomplete and configures kitty terminal:
 #    - zsh, zsh-autosuggestions, zsh-syntax-highlighting, kitty,
 #      xdg-terminal-exec (manifests/fedora-user-apps.ini [shell])
@@ -46,7 +46,8 @@ Installs zsh + autosuggestions and kitty terminal defaults for SUDO_USER:
   - installs xdg-terminals.list and environment.d TERMINAL/SHELL defaults
   - installs Nerd Font symbol fonts into ~/.local/share/fonts for other apps
   - sets the login shell to zsh
-  - sets GNOME default terminal to kitty and refreshes the user session env
+  - sets GNOME default terminal to kitty when GNOME Shell is installed
+    (skipped on Hyprland-only machines) and refreshes the user session env
 
 Set KITTY_NIGHTLY_REFRESH=1 to reinstall the hash-pinned nightly build.
 
@@ -254,6 +255,17 @@ install_kitty_nightly() {
 }
 
 apply_terminal_defaults() {
+    # GNOME is optional in the smart installer (Hyprland-only path). Only touch
+    # GNOME's default terminal gsettings when GNOME Shell is actually present.
+    if ! pkg_installed gnome-shell; then
+        info "GNOME Shell not installed — skipping GNOME default terminal gsettings."
+        return 0
+    fi
+    if (( DRY_RUN )); then
+        info "[dry-run] would set GNOME default terminal to kitty (exec + exec-arg)"
+        _log_write "DRYRUN gsettings GNOME default terminal -> kitty"
+        return 0
+    fi
     apply_gsettings org.gnome.desktop.default-applications.terminal exec "'kitty'"
     apply_gsettings org.gnome.desktop.default-applications.terminal exec-arg "'--'"
 }
@@ -280,7 +292,7 @@ update_user_session_env() {
 }
 
 main() {
-    stage_init "GNOME Stage 10 — Zsh shell + kitty terminal"
+    stage_init "Fedora Stage 10 — Zsh shell + kitty terminal"
     detect_target_user
 
     step "zsh + terminal packages"
@@ -313,7 +325,7 @@ main() {
         run usermod -s "$zsh_bin" "$TARGET_USER"
     fi
 
-    step "GNOME default terminal -> kitty"
+    step "GNOME default terminal -> kitty (when GNOME is installed)"
     apply_terminal_defaults
 
     step "User session environment"
@@ -322,7 +334,7 @@ main() {
     stage_done "Stage 10 complete"
     info "Open a new kitty window to start using zsh + autosuggestions, Arabic bidi layout and kitty shortcuts."
     info "Accept the gray suggestion with Right arrow / End; Alt+F accepts one word."
-    info "Kitty shortcuts: Ctrl+Shift+C/V copy/paste, Ctrl+Shift+T new tab, Ctrl+Shift+N new window (see README)."
+    info "Kitty shortcuts: Ctrl+Shift+C/V copy/paste, Ctrl+Shift+T new tab, Ctrl+Shift+N new window (see docs/kitty-shortcuts.md)."
 }
 
 main "$@"

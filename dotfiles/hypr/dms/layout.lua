@@ -2,24 +2,16 @@
 
 hl.config({
 	general = {
-		border_size = 1,
+		gaps_in = 0,
+		gaps_out = 0,
+		border_size = 0,
 		resize_on_border = false,
-		layout = "master",
-	},
-	master = {
-		orientation = "left",
-		new_status = "slave",
-		new_on_top = false,
-		mfact = 0.5,
 	},
 	decoration = {
-		rounding = 14,
+		rounding = 0,
 		blur = {
 			passes = 2,
 		},
-	},
-	binds = {
-		drag_center_window = false,
 	},
 })
 

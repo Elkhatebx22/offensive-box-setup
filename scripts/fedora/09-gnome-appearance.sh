@@ -187,6 +187,7 @@ main() {
 
     stage_done "Stage 09 complete — GNOME appearance"
     info "Log out and back in to reload GNOME Shell extensions/theme on Wayland."
+    info "GNOME shortcuts guide: docs/gnome-shortcuts.md"
 }
 
 main "$@"

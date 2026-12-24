@@ -24,8 +24,10 @@ local home = os.getenv("HOME") or "/home/memo"
 
 -- ── XDG ──
 hl.env("XDG_CURRENT_DESKTOP", "Hyprland")
-hl.env("XDG_SESSION_DESKTOP", "Hyprland")
+hl.env("XDG_SESSION_DESKTOP", "hyprland")
 hl.env("XDG_SESSION_TYPE", "wayland")
+-- GDM exports this for non-GNOME sessions too; keep the menu namespace empty.
+hl.env("XDG_MENU_PREFIX", "")
 
 -- ── Font Rendering ──
 hl.env("FREETYPE_PROPERTIES", "cff:no-stem-darkening=0 autofitter:no-stem-darkening=0")

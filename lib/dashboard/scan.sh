@@ -5,11 +5,15 @@
 #  and latest verification summary. (sourced)
 # =============================================================================
 # shellcheck shell=bash
+# shellcheck disable=SC2034  # DASH_MENU_* globals are consumed by dashboard.sh
 
 _dashboard_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=manifest.sh
 # shellcheck disable=SC1091
 source "$_dashboard_lib_dir/manifest.sh"
+# shellcheck source=../fedora/detect.sh
+# shellcheck disable=SC1091
+source "$_dashboard_lib_dir/../fedora/detect.sh"
 
 declare -A FED_PINS=() VPS_PINS=()
 BURP_VERSION=""
@@ -113,6 +117,50 @@ scan_parity() {
         mapfile -t PARITY_FAIL_LINES < <(printf '%s\n' "$PARITY_OUT" \
             | grep -E '^FAIL[[:space:]]' || true)
     fi
+}
+
+scan_fedora_desktops() {
+    # Read-only desktop / login-manager / launcher scan for the dynamic menu.
+    detect_fedora_state "$TARGET_HOME"
+}
+
+build_fedora_main_menu() {
+    # build_fedora_main_menu — populate DASH_MENU_LABELS / DASH_MENU_ACTIONS
+    # using the detected desktop state. Keeps the main menu short: desktops
+    # live behind one context-aware "Fedora desktop" entry.
+    DASH_MENU_LABELS=()
+    DASH_MENU_ACTIONS=()
+    local desktop_label="Fedora desktop setup"
+    local desktop_desc="No desktop detected · guided setup for GNOME and/or Hyprland/DMS"
+    case ${DETECT_DESKTOP_MODE:-none} in
+        both)
+            desktop_label="Fedora desktops (GNOME + Hyprland/DMS)"
+            desktop_desc="Both detected · guided smart setup/update, or choose GNOME or Hyprland/DMS"
+            ;;
+        gnome)
+            desktop_label="Fedora desktop (GNOME)"
+            desktop_desc="GNOME detected · guided smart update, add Hyprland/DMS, or choose a desktop"
+            ;;
+        hyprland)
+            desktop_label="Fedora desktop (Hyprland / DMS)"
+            desktop_desc="Hyprland/DMS detected · guided smart update, add GNOME, or choose a desktop"
+            ;;
+    esac
+    DASH_MENU_LABELS+=(
+        "Checks & verification|Verify the setup, view reports, check versions, refresh status"
+        "Logs & cleanup|Read recent logs and delete old logs"
+        "System updates|Preview or install Fedora package updates"
+        "${desktop_label}|${desktop_desc}"
+        "Security / pentest tools|Install tools, wordlists, Burp Suite, and Caido"
+        "SSH / remote login security|Check or change remote login with Tailscale or OpenSSH"
+        "Connect to a VPS over SSH|Check or update a remote Debian/Ubuntu server"
+        "Refresh status|Check this computer again; changes nothing"
+        "Exit|Close the dashboard"
+    )
+    DASH_MENU_ACTIONS=(
+        checks logs system_update desktop_setup pentest harden_ssh remote_vps
+        refresh exit
+    )
 }
 
 scan_fedora_rpms() {
@@ -722,6 +770,7 @@ format_parity_summary() {
 refresh_scan_data() {
     scan_parity
     if [[ $TARGET == fedora ]]; then
+        scan_fedora_desktops
         scan_fedora_rpms
         scan_fedora_pentest "$TARGET_HOME"
         scan_fedora_data "$TARGET_HOME"
@@ -793,6 +842,13 @@ print_fast_scan() {
             else
                 ui_health "$UI_MARK_OK" "$C_GREEN" "Packages" "$detail"
             fi
+        fi
+
+        detail="$(detect_desktop_summary) · launchers: ${DETECT_DESKTOP_ENTRY_COUNT} apps"
+        if [[ ${DETECT_DESKTOP_MODE:-none} == none ]]; then
+            ui_health "$UI_MARK_WARN" "$C_YEL" "Desktop" "$detail"
+        else
+            ui_health "$UI_MARK_OK" "$C_GREEN" "Desktop" "$detail"
         fi
 
         if [[ -z $TARGET_HOME || ! -d $TARGET_HOME ]]; then
@@ -940,6 +996,9 @@ print_fast_scan_details() {
     fi
 
     if [[ $TARGET == fedora ]]; then
+        ui_section "Detected desktop"
+        ui_kv "Desktops:" "$(detect_desktop_summary)"
+        ui_kv "Launchers:" "$(detect_launchers_summary) ($DETECT_DESKTOP_ENTRY_COUNT .desktop entries)"
         ui_section "Fedora packages, security tools & data"
         if [[ -n $FED_RPM_ERROR ]]; then
             ui_kv "Packages:" "could not check ($FED_RPM_ERROR)" "$C_DIM"

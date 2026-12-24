@@ -31,7 +31,10 @@ require("dms.cursor")
 -- Final overrides
 hl.config({
     general = {
-        border_size = 2,
+        gaps_in = 0,
+        gaps_out = 0,
+        border_size = 0,
+        resize_on_border = false,
         ["col.inactive_border"] = "rgba(00000000)",
     },
     -- App windows only; DMS surfaces keep their own radius from Theme.windowRadius.

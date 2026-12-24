@@ -1,6 +1,7 @@
 hl.on("hyprland.start", function()
-    hl.exec_cmd("dbus-update-activation-environment --all --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
-    hl.exec_cmd("xrdb -merge ~/.Xresources")
+    -- --all cannot be combined with explicit variable names; import the whole
+    -- Hyprland session environment into both D-Bus activation and systemd --user.
+    hl.exec_cmd("dbus-update-activation-environment --systemd --all")
 
     -- hl.exec_cmd("waybar")
 

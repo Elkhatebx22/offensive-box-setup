@@ -3,8 +3,8 @@
 -- ╚══════════════════════════════════════════════════════╝
 
 -- ── ROUNDING ──
--- DMS owns the global window radius (dms/layout.lua); only fullscreen stays square.
-hl.window_rule({ match = { fullscreen = true }, rounding = 0 })
+-- DMS owns the global window radius (dms/layout.lua); true fullscreen has no gap/border/transparency.
+hl.window_rule({ match = { fullscreen_state_internal = 2 }, rounding = 0, border_size = 0, opacity = "1.0 1.0 1.0 override", no_blur = true })
 
 -- ── CLIPSE ──
 -- hl.window_rule({ match = { class = "clipse" },     float = true, size = {622, 652}, stay_focused = true })
