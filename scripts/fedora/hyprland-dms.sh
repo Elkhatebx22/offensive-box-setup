@@ -135,7 +135,7 @@ main() {
     run systemctl set-default graphical.target
 
     # ------------------------------------------------- user services
-    step "User services (dms for Hyprland only + dsearch — enabled before first login)"
+    step "User services (dms + dfiles for Hyprland only + dsearch — enabled before first login)"
 
     # DMS must only start with a Hyprland session, never with GNOME (which uses
     # graphical-session.target too). Hyprland's launcher starts
@@ -155,6 +155,11 @@ Wants=hyprland-session.target"
     else
         warn "Cannot enable dms.service (home or unit missing)."
     fi
+    if [[ -f /usr/lib/systemd/user/dfiles.service ]]; then
+        enable_user_unit dfiles.service hyprland-session.target
+    else
+        warn "Cannot enable dfiles.service (unit missing)."
+    fi
     enable_user_unit dsearch.service default.target
 
     # ------------------------------------------------------ user groups
@@ -167,7 +172,7 @@ Wants=hyprland-session.target"
     # ------------------------------------------------------------- summary
     echo
     ok "Next steps:"
-    echo "  1) (Optional) Install the Hyprland/Thunar dotfiles:  ./scripts/fedora/dotfiles.sh   (no sudo)"
+    echo "  1) (Optional) Install the Hyprland/Dux Files dotfiles: ./scripts/fedora/dotfiles.sh   (no sudo)"
     echo "  2) Reboot:                                    sudo systemctl reboot"
     echo "  3) At the login screen pick:                  Hyprland (uwsm-managed)"
     echo "  4) Switch login manager later:                sudo ./scripts/fedora/switch-login.sh {greetd|sddm|gdm}"

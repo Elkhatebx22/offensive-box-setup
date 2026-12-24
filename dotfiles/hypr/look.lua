@@ -56,7 +56,7 @@ hl.config({
         disable_hyprland_logo = true,
 	disable_splash_rendering = true,
         enable_swallow = true,
-        swallow_regex = "^(kitty|foot|nautilus|nemo|thunar|btrfs-assistant)$",
+        swallow_regex = "^(kitty|foot|nautilus|nemo|thunar|dev\\.duxlabs\\.files|btrfs-assistant)$",
         vrr = 0,
         mouse_move_enables_dpms = true,
         allow_session_lock_restore = true,
@@ -77,6 +77,7 @@ hl.config({
 -- Opacity
 hl.window_rule({ match = { class = "^(kitty)$" },  opacity = "0.85 0.85" })
 hl.window_rule({ match = { class = "^(thunar)$" }, opacity = "0.85 0.85" })
+hl.window_rule({ match = { class = "^(dev\\.duxlabs\\.files)$" }, opacity = "0.85 0.85" })
 
 -- Blur
 --windowrulev2 = opacity 0.85 0.85, class:^(kitty)$

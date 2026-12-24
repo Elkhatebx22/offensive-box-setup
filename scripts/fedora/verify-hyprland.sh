@@ -34,6 +34,12 @@ done
 # shellcheck source=../../lib/fedora/common.sh
 source "$SCRIPT_DIR/../../lib/fedora/common.sh"
 
+user_default_fm_is_dfiles() {
+    local default
+    default=$(run_as_user_capture xdg-mime query default inode/directory)
+    [[ $default == "dev.duxlabs.files.desktop" ]]
+}
+
 hypr_wallpaper_configured() {
     local home=$1
     local session_file="$home/.local/state/dms/session.json"
@@ -88,6 +94,8 @@ main() {
     check "quickshell-git installed"        rpm -q quickshell-git
     check "dux-greeter installed"           rpm -q dux-greeter
     check "kitty installed"                 rpm -q kitty
+    soft_check "dux-files installed"        rpm -q dux-files
+    soft_check "dfiles binary present"      test -x /usr/bin/dfiles
     soft_check "uwsm installed"             rpm -q uwsm
     soft_check "xdg-desktop-portal-hyprland installed" rpm -q xdg-desktop-portal-hyprland
 
@@ -107,11 +115,13 @@ main() {
         soft_check "display-manager.service linked" test -L /etc/systemd/system/display-manager.service
     fi
 
-    step "User services (dms / dsearch)"
+    step "User services (dms / dfiles / dsearch)"
     check "dms.service enabled via hyprland-session.target" \
         test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/dms.service"
     check "dms.service not enabled via graphical-session.target (GNOME-safe)" \
         test ! -e "$target_home/.config/systemd/user/graphical-session.target.wants/dms.service"
+    check "dfiles.service enabled via hyprland-session.target" \
+        test -L "$target_home/.config/systemd/user/hyprland-session.target.wants/dfiles.service"
     check "UWSM bridge: wayland-wm@hyprland.desktop.service wants hyprland-session.target" \
         bash -c "grep -qs '^Wants=hyprland-session.target' '$target_home/.config/systemd/user/wayland-wm@hyprland.desktop.service.d/10-hyprland-session.conf'"
     check "dsearch.service enabled via default.target" \
@@ -120,6 +130,13 @@ main() {
     step "Dotfiles / wallpaper (optional)"
     soft_check "Hyprland dotfiles installed (background.jpg)" \
         test -f "$target_home/.config/hypr/background.jpg"
+    soft_check "Hyprland dotfiles use Dux Files (vars.lua)" \
+        grep -qs '^fileManager[[:space:]]*=[[:space:]]*"dfiles"' "$target_home/.config/hypr/vars.lua"
+    soft_check "Dux Files is default directory handler" \
+        user_default_fm_is_dfiles
+    soft_check "Dux Files portal file chooser configured for Hyprland" \
+        grep -qs '^org\.freedesktop\.impl\.portal\.FileChooser=dfiles;' \
+            "$target_home/.config/xdg-desktop-portal/hyprland-portals.conf"
     soft_check "DMS Hyprland wallpaper configured" \
         hypr_wallpaper_configured "$target_home"
 

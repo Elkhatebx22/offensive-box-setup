@@ -57,6 +57,7 @@ offensive-box-setup/
 ├── manifests/
 │   ├── fedora-user-apps.ini        # Fedora base, optional, Hyprland/NVIDIA packages
 │   ├── fedora-pentest.ini          # Workstation pentest packages/pins/external rows
+│   ├── fedora-distrobox.ini        # Apt packages for the Distrobox Debian/Ubuntu container
 │   └── vps-hunting-server.ini      # VPS apt packages, pins, and 46 tool rows
 ├── scripts/
 │   ├── install-fedora.sh           # Fedora GNOME base orchestrator
@@ -73,7 +74,7 @@ offensive-box-setup/
 │   ├── fedora/                     # Shared Fedora helpers
 │   ├── vps/                        # Shared VPS helpers
 │   └── dashboard/                  # Manifest, scan, remote SSH, UI helpers
-├── dotfiles/                       # zsh, kitty, Hyprland/DMS, Thunar, environment.d
+├── dotfiles/                       # zsh, kitty, Hyprland/DMS (Dux Files default + Thunar fallback), environment.d
 ├── locks/                          # Hash-locked Python/Ruby dependencies (VPS)
 ├── router/
 │   ├── WE_HG8145V5.py              # Optional Huawei router IP-rotation helper
@@ -149,9 +150,10 @@ sudo ./scripts/install-hyprland.sh
 | `install-hyprland.sh --nvidia` | Run `nvidia-driver.sh --branch auto` first (refused for Kepler/470xx) |
 | `install-hyprland.sh --sddm` | Use SDDM (Wayland) instead of greetd |
 | `install-hyprland.sh --no-greeter` | Packages only; keep current display manager, no login configs |
-| `scripts/fedora/hyprland-dms.sh` | Enables COPRs `lionheartp/Hyprland`, `duxlabs/dms-git`, `duxlabs/dux-repo`; installs Hyprland/DMS/kitty/utilities + greetd/dux-greeter/SDDM; writes `/etc/greetd/config.toml` and `/etc/sddm.conf.d/10-wayland.conf`; links display-manager; enables user `dms.service` via `hyprland-session.target`; enables `dsearch.service`; adds user to `input`/`greeter` |
+| `scripts/fedora/hyprland-dms.sh` | Enables COPRs `lionheartp/Hyprland`, `duxlabs/dms-git`, `duxlabs/dux-repo`; installs Hyprland/DMS/utilities + greetd/dux-greeter/SDDM (kitty comes from the GNOME base); writes `/etc/greetd/config.toml` and `/etc/sddm.conf.d/10-wayland.conf`; links display-manager; enables user `dms.service` and `dfiles.service` via `hyprland-session.target`, and `dsearch.service`; adds user to `input`/`greeter` |
 | `scripts/fedora/nvidia-driver.sh` | Optional NVIDIA driver: `620` Turing+, `580xx` Maxwell/Pascal/Volta, `470xx` Kepler Xorg-only/refused; stays on nouveau/NVK when refused |
-| `scripts/fedora/dotfiles.sh` | Run WITHOUT sudo: copies `hypr/` + `Thunar/` to `~/.config`, sets DMS wallpaper, backs up `*.orig-f45`; keeps kitty unchanged |
+| `scripts/fedora/dotfiles.sh` | Run WITHOUT sudo: copies `hypr/` + `Thunar/` to `~/.config`, sets Dux Files as default directory/trash/sftp/smb handler and Hyprland file-chooser portal (Thunar stays as fallback), sets DMS wallpaper, backs up `*.orig-f45`; keeps kitty unchanged |
+| `scripts/fedora/distrobox.sh` | Run WITHOUT sudo: creates/maintains a Debian 13 (or Ubuntu 24.04) Distrobox container and installs apt packages from `manifests/fedora-distrobox.ini`; supports `--package`, `--export-app`, `--recreate`, `--dry-run` |
 | `scripts/fedora/switch-login.sh` | `sudo ./scripts/fedora/switch-login.sh {greetd|sddm|gdm}` (`--dry-run` supported) |
 | `scripts/fedora/verify-hyprland.sh` | PASS/FAIL/WARN report for the add-on |
 
@@ -171,6 +173,25 @@ sudo systemctl reboot
 ```
 
 At the greeter choose **Hyprland (uwsm-managed)**; GNOME remains selectable.
+
+### Distrobox (Debian / Ubuntu apps)
+
+`distrobox` is installed with the base `[dev]` stage beside `podman`. The
+user-level helper creates a Distrobox container and installs apt packages
+listed in `manifests/fedora-distrobox.ini` (`[debian]` or `[ubuntu]`):
+
+```bash
+./scripts/fedora/distrobox.sh                    # Debian 13 container named "debian"
+./scripts/fedora/distrobox.sh --distro ubuntu --name ubuntu
+./scripts/fedora/distrobox.sh --package firefox-esr --export-app firefox-esr
+./scripts/fedora/distrobox.sh --dry-run
+distrobox list
+distrobox enter debian
+```
+
+Run as your normal user (no sudo). Package installs and exported GUI launchers
+stay inside the container; export apps with `distrobox-export --app <app>` and
+CLI tools with `distrobox-export --bin /usr/bin/<cmd>` from inside it.
 
 ## 3. VPS Hunting Server
 
@@ -295,7 +316,7 @@ GitHub Actions runs the same `make check` workflow on pushes and pull requests; 
 
 Exact package lists: plain INI/TSV files under [`manifests/`](manifests/) ([`fedora-user-apps.ini`](manifests/fedora-user-apps.ini), [`vps-hunting-server.ini`](manifests/vps-hunting-server.ini)). Security tooling: Section 6.
 
-- **Fedora base:** GNOME apps and fonts, media codecs/players, dev toolchain (GCC/CMake, Git, Python/uv, Node, Go, Neovim), KVM/libvirt, network/storage/firmware utilities, zsh + kitty nightly (Arabic bidi), GPaste clipboard, `uresourced` + swap fallback.
+- **Fedora base:** GNOME apps and fonts, media codecs/players, dev toolchain (GCC/CMake, Git, Python/uv, Node, Go, Neovim), KVM/libvirt, Podman + Distrobox, network/storage/firmware utilities, zsh + kitty nightly (Arabic bidi), GPaste clipboard, `uresourced` + swap fallback.
 - **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper; `--vencord` Discord mod.
 - **Hyprland/DMS:** Hyprland/DMS stack, greetd/DMS greeter or SDDM, optional NVIDIA 620/580/470xx branches.
 - **VPS baseline:** apt base tools/build deps, Go `1.27.5`, Python/pipx + Ruby gem locks, recon utilities (`nmap`, `whois`, DNS clients).

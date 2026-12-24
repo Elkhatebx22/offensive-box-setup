@@ -3,5 +3,5 @@
 -- ╚══════════════════════════════════════════════════════╝
 
 terminal    = "kitty"
-fileManager = "thunar"
+fileManager = "dfiles"
 -- menu        = "rofi --show drun"

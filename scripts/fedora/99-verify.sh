@@ -203,7 +203,7 @@ main() {
 
     step "Development tools"
     local cmd
-    for cmd in gcc g++ cmake ninja meson make python3 pip3 node npm yarn uv go git gh rg fd fzf zoxide eza bat tmux nvim jq yq podman podman-compose shellcheck strace gdb; do
+    for cmd in gcc g++ cmake ninja meson make python3 pip3 node npm yarn uv go git gh rg fd fzf zoxide eza bat tmux nvim jq yq podman podman-compose distrobox shellcheck strace gdb; do
         check "command: $cmd" command -v "$cmd"
     done
     soft_check "optional: java" command -v java

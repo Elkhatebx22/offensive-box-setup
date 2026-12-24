@@ -14,6 +14,8 @@ hl.window_rule({ match = { fullscreen = true }, rounding = 0 })
 
 -- ── FILE MANAGER / APPS ──
 -- hl.window_rule({ match = { class = "^(thunar)$" },              opacity = "0.85 override" })
+-- Dux Files open/save chooser dialogs
+hl.window_rule({ match = { class = "^(dev\\.duxlabs\\.files\\.chooser)$" }, float = true, center = true })
 -- hl.window_rule({ match = { class = "code" },                    opacity = "0.90" })
 -- hl.window_rule({ match = { class = "org.telegram.desktop" },    opacity = "0.85" })
 

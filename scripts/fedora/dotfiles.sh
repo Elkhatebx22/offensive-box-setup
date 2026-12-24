@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # =============================================================================
 #  dotfiles.sh  (Hyprland edition — OPTIONAL, run as your normal user!)
-#  Copies the bundled Hyprland / Thunar dotfiles from dotfiles/ into ~/.config
-#  and sets the Hyprland/DMS wallpaper to ~/.config/hypr/background.jpg
+#  Copies the bundled Hyprland / Dux Files / Thunar dotfiles from dotfiles/ into
+#  ~/.config and sets the Hyprland/DMS wallpaper to ~/.config/hypr/background.jpg
+#  - configures Dux Files as the default file manager and Hyprland file-chooser
+#    portal backend (Thunar stays installed as a fallback)
 #  - shared kitty config stays managed by scripts/fedora/10-zsh.sh
 #  - GNOME wallpaper stays managed by scripts/fedora/09-gnome-appearance.sh
 #  - existing files are backed up once as <file>.orig-f45
@@ -33,10 +35,18 @@ Usage: ./scripts/fedora/${0##*/} [--dry-run] [--force-dotfiles]
 
 Run as your normal user (no sudo). Installs from dotfiles/ at the repo root:
   hypr   -> ~/.config/hypr
-  Thunar -> ~/.config/Thunar
+  Thunar -> ~/.config/Thunar (fallback file manager)
 
 Existing files are backed up once as <file>.orig-f45. Once a backup exists,
 modified destinations are kept on re-run unless --force-dotfiles is passed.
+
+When dfiles is installed:
+  - sets dev.duxlabs.files.desktop as the default handler for directories,
+    trash, sftp and smb URIs;
+  - configures Dux Files as the Hyprland file-chooser portal backend
+    (per-user ~/.config/xdg-desktop-portal/hyprland-portals.conf, with gtk
+    kept as fallback). Re-login or run
+    `systemctl --user restart xdg-desktop-portal.service` in Hyprland.
 
 Sets the Hyprland/DMS wallpaper to ~/.config/hypr/background.jpg:
   - uses running DMS IPC when available;
@@ -180,6 +190,48 @@ PY
     ok "Configured DMS wallpaper: $wallpaper (${session_file})"
 }
 
+configure_dfiles() {
+    if ! command -v dfiles >/dev/null 2>&1; then
+        warn "dfiles not found — skipping Dux Files desktop integration."
+        return 0
+    fi
+    if [[ ! -f /usr/share/applications/dev.duxlabs.files.desktop ]]; then
+        warn "Dux Files desktop entry not found — skipping default file manager setup."
+        return 0
+    fi
+
+    if (( DRY_RUN )); then
+        info "[dry-run] would set Dux Files as default for inode/directory, trash, sftp, smb"
+        info "[dry-run] would run: dfiles portal install --no-restart (Hyprland portal config)"
+        _log_write "DRYRUN configure Dux Files default handler + Hyprland portal"
+        return 0
+    fi
+
+    local mt
+    for mt in inode/directory x-scheme-handler/trash x-scheme-handler/sftp x-scheme-handler/smb; do
+        run_as_user xdg-mime default dev.duxlabs.files.desktop "$mt"
+    done
+    ok "Set Dux Files as default handler for directories, trash, sftp and smb."
+
+    local run_dir
+    run_dir=$(mktemp -d "${TMPDIR:-/tmp}/dfiles-portal.XXXXXX") \
+        || die "mktemp failed for Dux Files portal setup"
+    # Run an isolated instance (separate runtime dir, no live session bus) so a
+    # running GNOME/other-session dfiles daemon cannot intercept the request
+    # and write the wrong <desktop>-portals.conf.
+    if ! run_as_user_try env \
+        XDG_CURRENT_DESKTOP="Hyprland" \
+        XDG_RUNTIME_DIR="$run_dir" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$run_dir/no-session-bus" \
+        dfiles portal install --no-restart; then
+        rm -rf -- "$run_dir"
+        die "Failed to configure Dux Files portal for Hyprland"
+    fi
+    rm -rf -- "$run_dir"
+    ok "Configured Dux Files as the Hyprland file-chooser portal backend."
+    info "Restart xdg-desktop-portal.service in Hyprland (or re-login) to activate it."
+}
+
 info "Source: ${DOTFILES_DIR}  ->  ${TARGET_HOME}/.config"
 
 copied=0
@@ -200,6 +252,9 @@ else
     ok "Processed ${copied} dotfile(s) into ${TARGET_HOME}/.config."
     info "Existing files are kept as *.orig-f45 backups; modified files are kept unless --force-dotfiles is passed."
 fi
+
+step "Dux Files desktop integration"
+configure_dfiles
 
 step "Hyprland / DMS wallpaper"
 set_hyprland_wallpaper
