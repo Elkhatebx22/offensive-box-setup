@@ -194,6 +194,80 @@ shell_extension_enabled() {
     [[ $exts == *"'${uuid}'"* ]]
 }
 
+schemadir_gsettings_value_is() {
+    local schemadir=$1 schema=$2 key=$3 want=$4 got
+    got=$(run_as_user_capture gsettings --schemadir "$schemadir" get "$schema" "$key" || true)
+    [[ $got == "$want" ]]
+}
+
+extension_installed() {
+    local uuid=$1
+    shift
+    local ext_dir="$TARGET_HOME/.local/share/gnome-shell/extensions/$uuid" path
+    [[ -f $ext_dir/metadata.json && -f $ext_dir/extension.js ]] || return 1
+    for path in "$@"; do
+        [[ -e "$ext_dir/$path" ]] || return 1
+    done
+}
+
+extension_with_schemas_installed() {
+    local uuid=$1
+    shift
+    extension_installed "$uuid" schemas/gschemas.compiled "$@"
+}
+
+search_providers_configured() {
+    local disabled enabled order
+    disabled=$(gnome_get_gsettings org.gnome.desktop.search-providers disabled)
+    enabled=$(gnome_get_gsettings org.gnome.desktop.search-providers enabled)
+    order=$(gnome_get_gsettings org.gnome.desktop.search-providers sort-order)
+    [[ $disabled == "['org.gnome.Boxes.desktop', 'org.gnome.seahorse.Application.desktop', 'org.gnome.Software.desktop', 'org.gnome.Calendar.desktop', 'org.mozilla.firefox.desktop', 'org.gnome.clocks.desktop', 'org.gnome.Characters.desktop']" ]] || return 1
+    [[ $enabled == "@as []" || $enabled == "[]" ]] || return 1
+    [[ $order == "['org.gnome.Calculator.desktop', 'org.gnome.Nautilus.desktop', 'org.gnome.Settings.desktop', 'org.gnome.GPaste.Ui.desktop', 'org.gnome.Contacts.desktop']" ]]
+}
+
+quick_settings_super_s_cleared() {
+    local got
+    got=$(gnome_get_gsettings org.gnome.shell.keybindings toggle-quick-settings)
+    [[ $got == "@as []" || $got == "[]" ]]
+}
+
+launchpad_search_shortcut_configured() {
+    local schemadir="$TARGET_HOME/.local/share/gnome-shell/extensions/launchpad-search@mateusseiboth.github.io/schemas"
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.launchpad-search toggle-launcher "['<Super>s']"
+}
+
+dynamic_music_pill_settings_configured() {
+    local schemadir="$TARGET_HOME/.local/share/gnome-shell/extensions/dynamic-music-pill@andbal/schemas"
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill enable-lyrics true || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill lyric-fade-enable false || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill panel-pill-width 250 || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill pill-dynamic-width false || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill pill-enable-word-level false || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill pill-width 250 || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill position-mode 1 || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill scroll-text false || return 1
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.dynamic-music-pill target-container 2
+}
+
+quick_settings_audio_panel_order_configured() {
+    local schemadir="$TARGET_HOME/.local/share/gnome-shell/extensions/quick-settings-audio-panel@rayzeq.github.io/schemas"
+    [[ -f $schemadir/gschemas.compiled ]] || return 0
+    schemadir_gsettings_value_is "$schemadir" \
+        org.gnome.shell.extensions.quick-settings-audio-panel widgets-order \
+        "['profile-switcher', 'output-volume-slider', 'perdevice-volume-sliders', 'balance-slider', 'input-volume-slider', 'applications-volume-sliders', 'mpris-controllers']"
+}
+
 gnome_custom_shortcut_ok() {
     local id=$1 binding=$2 command=$3 schema got_binding got_command
     schema=$(gnome_custom_keybinding_schema "$id")
@@ -557,6 +631,31 @@ main() {
         run_or_raise_shortcuts_configured
     soft_check "run-or-raise shortcuts avoid reserved/conflicting chords" \
         run_or_raise_shortcuts_no_conflicts
+    soft_check "GNOME search providers trimmed and ordered" \
+        search_providers_configured
+    soft_check "Quick Settings Super+S binding cleared" \
+        quick_settings_super_s_cleared
+    soft_check "Fuzzy Application Search extension installed" \
+        extension_installed "fuzzy-application-search@mkhl.codeberg.page" \
+        scoring.js
+    soft_check "Fuzzy Application Search extension enabled" \
+        shell_extension_enabled "fuzzy-application-search@mkhl.codeberg.page"
+    soft_check "Launchpad Search extension installed" \
+        extension_with_schemas_installed "launchpad-search@mateusseiboth.github.io" \
+        schemas/org.gnome.shell.extensions.launchpad-search.gschema.xml
+    soft_check "Launchpad Search extension enabled" \
+        shell_extension_enabled "launchpad-search@mateusseiboth.github.io"
+    soft_check "Launchpad Search shortcut is Super+S" \
+        launchpad_search_shortcut_configured
+    soft_check "Dynamic Music Pill extension installed" \
+        extension_with_schemas_installed "dynamic-music-pill@andbal" \
+        schemas/org.gnome.shell.extensions.dynamic-music-pill.gschema.xml
+    soft_check "Dynamic Music Pill extension enabled" \
+        shell_extension_enabled "dynamic-music-pill@andbal"
+    soft_check "Dynamic Music Pill calm settings configured" \
+        dynamic_music_pill_settings_configured
+    soft_check "Quick Settings Audio Panel widget order saved (if installed)" \
+        quick_settings_audio_panel_order_configured
 
     step "Services / power"
     local svc

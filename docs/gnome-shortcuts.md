@@ -4,8 +4,8 @@ Effective shortcuts for the **Fedora 45 GNOME Shell 51.2** workstation setup in
 this repo. These are GNOME session shortcuts configured by
 [`scripts/fedora/09-gnome-appearance.sh`](../scripts/fedora/09-gnome-appearance.sh)
 and [`scripts/fedora/11-clipboard.sh`](../scripts/fedora/11-clipboard.sh), plus
-repo-managed custom/run-or-raise shortcuts, stock GNOME/Fedora bindings and
-installed extensions.
+repo-managed custom/run-or-raise shortcuts, search/launcher and media
+extensions, stock GNOME/Fedora bindings and installed extensions.
 
 - **(custom)** marks a binding that differs from stock GNOME/Fedora defaults.
 - **(Dash to Dock)** and **(GPaste)** mark extension/daemon bindings.
@@ -67,6 +67,73 @@ repo-managed custom-shortcut bindings.
 > effect after disabling and re-enabling `run-or-raise@edvard.cz` (or logging
 > out/in).
 
+## Search, launcher and media extensions
+
+Stage 09 pins three extensions.gnome.org ZIPs by version tag and SHA-256,
+verifies each archive's metadata UUID, installs them under
+`~/.local/share/gnome-shell/extensions/`, records `.ego-pin` stamps, compiles
+bundled GSettings schemas, and merges their UUIDs into
+`org.gnome.shell enabled-extensions` without dropping existing user
+extensions:
+
+| Extension | UUID | Version | EGO tag |
+|---|---|---|---|
+| [Fuzzy Application Search](https://extensions.gnome.org/extension/8544/) | `fuzzy-application-search@mkhl.codeberg.page` | v3 | `78247` |
+| [Launchpad Search](https://extensions.gnome.org/extension/11646/) | `launchpad-search@mateusseiboth.github.io` | v1.4.1 (EGO v6) | `79632` |
+| [Dynamic Music Pill](https://extensions.gnome.org/extension/9334/) | `dynamic-music-pill@andbal` | v71 | `78677` |
+
+### GNOME search providers
+
+Native `Super` overview search uses only the trimmed/ordered GNOME search
+providers below; unrelated enabled providers are cleared, while Weather remains
+at its default-disabled state:
+
+- **Sort order:** Calculator, Nautilus (Files), Settings, GPaste UI, Contacts.
+- **Disabled list:** Boxes, Seahorse, GNOME Software, Calendar, Firefox,
+  Clocks, Characters.
+- **Enabled overrides:** empty (`[]`), so each provider's own default state
+  applies; Weather remains at its default-disabled state.
+
+This removes slow or irrelevant remote/application results from the overview
+without replacing GNOME's native `Super` search. Fuzzy Application Search
+improves app-name matching within that overview; it has no shortcut of its own.
+
+### Launchpad Search (`Super+S`)
+
+Launchpad Search provides the Spotlight-style launcher (apps, open windows,
+files, calculations, unit conversions, commands, system actions, web search and
+overview search-provider results). Its `toggle-launcher` key is set to
+`['<Super>s']`; the extension's own default is `['<Super><Alt>space']`.
+
+Stock GNOME maps `Super+S` to Quick Settings, so Stage 09 also clears
+`org.gnome.shell.keybindings toggle-quick-settings` to `[]`. Use the top-bar
+Quick Settings menu instead; `Super+S` now opens Launchpad Search.
+
+### Dynamic Music Pill (calm layout)
+
+Stage 09 enables `dynamic-music-pill@andbal` with a stationary panel layout:
+
+- mounted in the top-panel center box first position (`target-container=2`,
+  `position-mode=1`), left of the clock;
+- fixed 250 px width in the panel (`panel-pill-width=250`, `pill-width=250`)
+  with dynamic width disabled (`pill-dynamic-width=false`);
+- lyric display enabled (`enable-lyrics=true`) but word-level karaoke and lyric
+  fade disabled (`pill-enable-word-level=false`, `lyric-fade-enable=false`);
+- scrolling text disabled (`scroll-text=false`).
+
+### Quick Settings Audio Panel (optional widget order)
+
+When the unrelated user-installed Quick Settings Audio Panel extension
+(`quick-settings-audio-panel@rayzeq.github.io`) is already present with compiled
+schemas, Stage 09 saves its widget order as:
+
+`profile-switcher`, `output-volume-slider`, `perdevice-volume-sliders`,
+`balance-slider`, `input-volume-slider`, `applications-volume-sliders`,
+`mpris-controllers`.
+
+If that extension is absent, Stage 09 skips this optional setting and leaves all
+other user extensions/settings intact.
+
 ## Setup-specific and extension shortcuts
 
 The setup-specific clipboard change is that **GPaste owns `Super+V`**, and the
@@ -77,6 +144,7 @@ maps both `Super+V` and `Super+M` to the notification list.
 |---|---|
 | `Super+V` | Open GPaste clipboard history **(custom; GPaste)** |
 | `Super+M` | Toggle the GNOME notification list/message tray **(custom: stock also uses `Super+V`)** |
+| `Super+S` | Open Launchpad Search **(custom; stock GNOME Quick Settings binding cleared)** |
 | `Super+Q` | Reveal the dock and show app slot numbers for 2 seconds **(Dash to Dock)** |
 | `Super+1` … `Super+0` | Activate/cycle dock app slot 1–10 using `click-action = cycle-windows` **(Dash to Dock)** |
 | `Super+Ctrl+1` … `Super+Ctrl+0` | Open a new window for dock app slot 1–10 (Ctrl+click behavior) **(Dash to Dock)** |
@@ -103,7 +171,7 @@ Dash to Dock adds slot `0` (10th app) for `Super` and `Super+Ctrl`, adds the
 | `Ctrl+Alt+Tab` | Move keyboard focus between system controls (top bar, dash, etc.); add `Shift` for reverse |
 | `Ctrl+Alt+Escape` | Cycle system controls directly; add `Shift` for reverse |
 | `Alt+F2` | Open the Run Command dialog |
-| `Super+S` | Toggle Quick Settings |
+| `Super+S` | Open Launchpad Search **(custom; stock Quick Settings binding cleared)** |
 | `Super+N` | Focus the active notification |
 
 ## Windows and workspaces
@@ -307,6 +375,23 @@ gnome-extensions info run-or-raise@edvard.cz
 gsettings get org.gnome.shell enabled-extensions
 cat ~/.config/run-or-raise/shortcuts.conf
 
+# Inspect or reset GNOME search providers, Launchpad, Dynamic Music Pill and
+# Quick Settings Audio Panel settings
+gsettings get org.gnome.desktop.search-providers disabled
+gsettings get org.gnome.desktop.search-providers enabled
+gsettings get org.gnome.desktop.search-providers sort-order
+gsettings get org.gnome.shell.keybindings toggle-quick-settings
+launchpad_schemas="$HOME/.local/share/gnome-shell/extensions/launchpad-search@mateusseiboth.github.io/schemas"
+dmp_schemas="$HOME/.local/share/gnome-shell/extensions/dynamic-music-pill@andbal/schemas"
+audio_schemas="$HOME/.local/share/gnome-shell/extensions/quick-settings-audio-panel@rayzeq.github.io/schemas"
+gsettings --schemadir "$launchpad_schemas" get org.gnome.shell.extensions.launchpad-search toggle-launcher
+gsettings --schemadir "$dmp_schemas" list-recursively org.gnome.shell.extensions.dynamic-music-pill | sort
+gsettings --schemadir "$audio_schemas" get org.gnome.shell.extensions.quick-settings-audio-panel widgets-order
+
+# Restore stock Quick Settings Super+S (change Launchpad away first to avoid a conflict)
+gsettings --schemadir "$launchpad_schemas" reset org.gnome.shell.extensions.launchpad-search toggle-launcher
+gsettings reset org.gnome.shell.keybindings toggle-quick-settings
+
 # Remove only the repo-managed run-or-raise block (keeps user lines)
 python3 - <<'PY'
 from pathlib import Path
@@ -357,11 +442,13 @@ block while leaving unrelated custom entries and user `shortcuts.conf` lines
 intact.
 
 After enabling GPaste or GNOME extensions for the first time (including
-`run-or-raise`), log out and back in so the shell loads them. The workstation
-also enables other shell extensions for UI customization (Just Perfection,
+`run-or-raise`, Fuzzy Application Search, Launchpad Search and Dynamic Music
+Pill), log out and back in so the shell loads them. The workstation also
+preserves unrelated user extensions for UI customization (Just Perfection,
 Quick Settings Audio Panel, Bluetooth Quick Connect, Tailscale, Hide Power Mode,
 etc.); this guide documents stock GNOME, Dash to Dock, GPaste, the repo-managed
-custom shortcuts, and the `run-or-raise` focus shortcuts.
+custom shortcuts, the trimmed search providers, pinned search/media extensions
+and the `run-or-raise` focus shortcuts.
 
 ## Verification
 
@@ -376,6 +463,22 @@ gsettings get org.gnome.shell.extensions.dash-to-dock shortcut-text
 gnome-extensions info GPaste@gnome-shell-extensions.gnome.org
 gnome-extensions info dash-to-dock@micxgx.gmail.com
 gnome-extensions info run-or-raise@edvard.cz
+gnome-extensions info fuzzy-application-search@mkhl.codeberg.page
+gnome-extensions info launchpad-search@mateusseiboth.github.io
+gnome-extensions info dynamic-music-pill@andbal
+gsettings get org.gnome.desktop.search-providers disabled
+gsettings get org.gnome.desktop.search-providers enabled
+gsettings get org.gnome.desktop.search-providers sort-order
+gsettings get org.gnome.shell.keybindings toggle-quick-settings
+launchpad_schemas="$HOME/.local/share/gnome-shell/extensions/launchpad-search@mateusseiboth.github.io/schemas"
+dmp_schemas="$HOME/.local/share/gnome-shell/extensions/dynamic-music-pill@andbal/schemas"
+audio_schemas="$HOME/.local/share/gnome-shell/extensions/quick-settings-audio-panel@rayzeq.github.io/schemas"
+gsettings --schemadir "$launchpad_schemas" get org.gnome.shell.extensions.launchpad-search toggle-launcher
+gsettings --schemadir "$dmp_schemas" get org.gnome.shell.extensions.dynamic-music-pill pill-width
+gsettings --schemadir "$dmp_schemas" get org.gnome.shell.extensions.dynamic-music-pill panel-pill-width
+gsettings --schemadir "$dmp_schemas" get org.gnome.shell.extensions.dynamic-music-pill target-container
+gsettings --schemadir "$dmp_schemas" get org.gnome.shell.extensions.dynamic-music-pill position-mode
+gsettings --schemadir "$audio_schemas" get org.gnome.shell.extensions.quick-settings-audio-panel widgets-order
 cat ~/.config/run-or-raise/shortcuts.conf
 gpaste-client history
 sudo ./scripts/fedora/99-verify.sh
@@ -388,8 +491,13 @@ chords do not conflict with reserved GNOME/GPaste/Dash-to-Dock keys or other
 custom shortcuts. For focus-or-launch behavior it soft-checks that
 `run-or-raise` is installed and enabled, that its expected shortcut entries are
 configured, and that its chords avoid reserved keys and other custom
-shortcuts. The GPaste daemon check is marked a soft check with a re-login hint
-if the extension/daemon has not started yet.
+shortcuts. Search checks soft-verify the trimmed/ordered providers, cleared
+Quick Settings `Super+S`, installed/enabled Fuzzy Application Search, Launchpad
+Search and Dynamic Music Pill extensions (including required files and compiled
+schemas), Launchpad's `Super+S` binding, Dynamic Music Pill's calm settings,
+and the optional Quick Settings Audio Panel widget order. The GPaste daemon
+check is marked a soft check with a re-login hint if the extension/daemon has
+not started yet.
 
 ## Related shell aliases (zsh)
 

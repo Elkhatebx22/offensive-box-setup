@@ -42,6 +42,48 @@ apply_gsettings() {
     gnome_apply_settings "$1" "$2" "$3"
 }
 
+gnome_apply_settings_schemadir() {
+    # gnome_apply_settings_schemadir <schema-dir> <schema> <key> <value> [...]
+    # Like gnome_apply_settings, for extension-local schemas not present in the
+    # system GSettings schema directory.
+    local schema_dir=$1
+    shift
+    (( $# == 0 )) && return 0
+    (( $# % 3 == 0 )) \
+        || die "gnome_apply_settings_schemadir: expected schema/key/value triples"
+    [[ $schema_dir == /* ]] \
+        || die "gnome_apply_settings_schemadir: schema directory must be absolute: $schema_dir"
+    if (( DRY_RUN )); then
+        local schema key value
+        while (( $# )); do
+            schema=$1 key=$2 value=$3
+            info "[dry-run] would set ${schema} ${key} = ${value} (schemas: ${schema_dir})"
+            _log_write "DRYRUN gsettings --schemadir ${schema_dir} set ${schema} ${key} ${value}"
+            shift 3
+        done
+        return 0
+    fi
+
+    [[ -n ${TARGET_USER:-} && -n ${TARGET_HOME:-} ]] \
+        || die "gnome_apply_settings_schemadir: target user context is not initialized"
+    [[ -f $schema_dir/gschemas.compiled ]] \
+        || die "gnome_apply_settings_schemadir: compiled schema not found: $schema_dir/gschemas.compiled"
+    info "Applying $(( $# / 3 )) GSettings value(s) from ${schema_dir} for ${TARGET_USER}"
+    run_as_user bash -c '
+        set -e
+        schema_dir=$1
+        shift
+        while (( $# )); do
+            schema=$1 key=$2 value=$3
+            shift 3
+            if ! gsettings --schemadir "$schema_dir" set "$schema" "$key" "$value"; then
+                echo "gsettings set failed: ${schema} ${key} = ${value} (schemas: ${schema_dir})" >&2
+                exit 1
+            fi
+        done
+    ' _ "$schema_dir" "$@"
+}
+
 gvariant_string() {
     # Quote a value as a GVariant text-mode string literal.
     local value=$1

@@ -466,6 +466,11 @@ get_log="$WORK/gsettings-get.log"
 cat > "$fake_gsettings" <<EOF
 #!/bin/sh
 set -eu
+schemadir=""
+if [ "\${1:-}" = --schemadir ]; then
+    schemadir=\$2
+    shift 2
+fi
 case "\${1:-}" in
     get)
         printf '%s %s %s\n' "\$2" "\$3" >> '$get_log'
@@ -477,7 +482,11 @@ case "\${1:-}" in
         esac
         ;;
     set)
-        printf '%s %s %s\n' "\$2" "\$3" "\$4" >> '$set_log'
+        if [ -n "\$schemadir" ]; then
+            printf '%s %s %s %s %s\n' --schemadir "\$schemadir" "\$2" "\$3" "\$4" >> '$set_log'
+        else
+            printf '%s %s %s\n' "\$2" "\$3" "\$4" >> '$set_log'
+        fi
         ;;
     *) exit 1 ;;
 esac
@@ -584,6 +593,66 @@ if [[ ! -s $set_log && ! -s $get_log ]]; then
 else
     fail "GNOME merge/apply dry-run does not invoke gsettings"
 fi
+
+schemadir="$gnome_home/.local/share/gnome-shell/extensions/demo@example.org/schemas"
+mkdir -p "$schemadir"
+: > "$schemadir/gschemas.compiled"
+: > "$set_log"
+: > "$get_log"
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=0
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_settings_schemadir "$schemadir" \
+        org.gnome.shell.extensions.demo enabled true \
+        org.gnome.shell.extensions.demo width 250
+) >/dev/null
+check_eq "gnome_apply_settings_schemadir applies schema-dir keys in order" \
+    "$(cat "$set_log")" \
+    "--schemadir $schemadir org.gnome.shell.extensions.demo enabled true"$'\n'"--schemadir $schemadir org.gnome.shell.extensions.demo width 250"
+
+: > "$set_log"
+missing_schemadir="$gnome_home/.local/share/gnome-shell/extensions/missing@example.org/schemas"
+dry_schemadir_out=$(
+    DRY_RUN=1
+    gnome_apply_settings_schemadir "$missing_schemadir" \
+        org.gnome.shell.extensions.demo width 250
+)
+if [[ $dry_schemadir_out == *"[dry-run]"* \
+    && $dry_schemadir_out == *"width = 250"* \
+    && ! -s $set_log ]]; then
+    pass "gnome_apply_settings_schemadir dry-run plans without compiled schemas"
+else
+    fail "gnome_apply_settings_schemadir dry-run plans without compiled schemas (got: $dry_schemadir_out)"
+fi
+
+missing_schemadir_rc=0
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=0
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_settings_schemadir "$missing_schemadir" \
+        org.gnome.shell.extensions.demo width 250
+) >/dev/null 2>&1 || missing_schemadir_rc=$?
+check_eq "gnome_apply_settings_schemadir requires compiled schemas" \
+    "$missing_schemadir_rc" "1"
+
+fails "gnome_apply_settings_schemadir rejects relative schema directories" \
+    gnome_apply_settings_schemadir "relative/schemas" \
+        org.gnome.shell.extensions.demo width 250
+fails "gnome_apply_settings_schemadir rejects incomplete key/value triples" \
+    gnome_apply_settings_schemadir "$schemadir" \
+        org.gnome.shell.extensions.demo width
 
 rr_conf="$gnome_home/.config/run-or-raise/shortcuts.conf"
 mkdir -p "$(dirname "$rr_conf")"

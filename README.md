@@ -40,7 +40,7 @@ sudo ./scripts/install-fedora.sh --gnome --update --yes   # non-interactive GNOM
 | `--third-party` | Tailscale + VS Code via `06-extra-apps.sh --all` |
 | `--spotify` / `--spicetify` | Spotify Flatpak / Spotify + Spicetify CLI + Marketplace |
 | `--pentest` | Security/web pentest tooling (`08-pentest.sh --all`) |
-| `--appearance` | Apply saved GNOME dock/theme/wallpaper (GNOME/both paths only; rejected for Hyprland-only plans) |
+| `--appearance` | Apply saved GNOME dock/theme/wallpaper plus pinned search/media extensions (GNOME/both paths only; rejected for Hyprland-only plans) |
 | `--vencord` | Vencord Installer CLI, Discord patch, 40-plugin preset |
 | `--local-apps` | Pinned local/third-party apps (`14-local-apps.sh`): Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, Pi |
 | `--help` | Show help |
@@ -61,7 +61,7 @@ sudo ./scripts/install-vps.sh --yes              # full install (includes update
 Exact package lists: plain INI/TSV files under [`manifests/`](manifests/) ([`fedora-user-apps.ini`](manifests/fedora-user-apps.ini), [`vps-hunting-server.ini`](manifests/vps-hunting-server.ini)). Security tooling: Section 6.
 
 - **Fedora base:** GNOME apps and fonts, media codecs/players, dev toolchain (GCC/CMake, Git, Python/uv, Node, Go, Neovim), KVM/libvirt, Podman + Distrobox, network/storage/firmware utilities, zsh + kitty nightly (Arabic bidi), GPaste clipboard, `uresourced` + swap fallback.
-- **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline, Trayscale; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper; `--vencord` Discord mod; `--local-apps` pinned Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, and Pi (all sha256-pinned in `manifests/fedora-local-apps.ini`; run standalone with `sudo ./scripts/fedora/14-local-apps.sh`).
+- **Optional Fedora:** `--optional` Java 25/Maven; `--lms` MariaDB/Valkey/Frappe deps; `--flatpak` Brave, OBS, Spotify, Obsidian, Notion, TickTick, Xmind, FDM, Termius, Outline, Trayscale; `--third-party` Tailscale/VS Code; `--spicetify` Spotify + Spicetify; `--appearance` GNOME dock/theme/icons/cursor/wallpaper + pinned search/media extensions; `--vencord` Discord mod; `--local-apps` pinned Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, and Pi (all sha256-pinned in `manifests/fedora-local-apps.ini`; run standalone with `sudo ./scripts/fedora/14-local-apps.sh`).
 - **Hyprland/DMS:** Hyprland/DMS stack, greetd/DMS greeter or SDDM, optional NVIDIA 620/580/470xx branches.
 - **VPS baseline:** apt base tools/build deps, Go `1.27.5`, Python/pipx + Ruby gem locks, recon utilities (`nmap`, `whois`, DNS clients).
 - **Shared baseline:** `git`, `curl`/`wget`, `jq`, `ripgrep`, `tmux`, `zip`/`unzip`, C/C++ toolchain, Python 3 + pip, Go. Workstation uses `uv`; VPS uses `pipx` + virtualenvs. Cloudflare WARP is excluded (no Fedora 45 repo metadata).
