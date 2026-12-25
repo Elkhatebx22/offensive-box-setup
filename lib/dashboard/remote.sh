@@ -566,6 +566,24 @@ exec runuser -u hunter -- env -i \
 EOF
 }
 
+remote_vps_os_supported() {
+    # remote_vps_os_supported <ID> <ID_LIKE> — Debian/Ubuntu or derivative.
+    local id=${1:-} like=${2:-} token
+    local -a like_tokens=()
+    id=${id,,}
+    like=${like,,}
+    case $id in
+        debian|ubuntu) return 0 ;;
+    esac
+    read -r -a like_tokens <<< "$like"
+    for token in "${like_tokens[@]}"; do
+        case $token in
+            debian|ubuntu) return 0 ;;
+        esac
+    done
+    return 1
+}
+
 remote_vps_build_update_script() {
     cat <<'EOF'
 set -euo pipefail
@@ -574,13 +592,13 @@ if [[ ! -r /etc/os-release ]]; then
     exit 1
 fi
 . /etc/os-release
-case ${ID:-} in
-    debian|ubuntu) ;;
-    *)
-        printf "error: this server runs '%s', which is not supported here. Remote updates need Debian or Ubuntu.\n" "${ID:-unknown}" >&2
-        exit 1
-        ;;
-esac
+EOF
+    declare -f remote_vps_os_supported
+    cat <<'EOF'
+if ! remote_vps_os_supported "${ID:-}" "${ID_LIKE:-}"; then
+    printf "error: this server runs '%s', which is not supported here. Remote updates need Debian or Ubuntu.\n" "${ID:-unknown}" >&2
+    exit 1
+fi
 export DEBIAN_FRONTEND=noninteractive
 printf '==> Refreshing package lists (apt-get update)\n'
 apt-get update
@@ -600,30 +618,37 @@ if [[ ! -r /etc/os-release ]]; then
     exit 1
 fi
 . /etc/os-release
-case ${ID:-} in
-    debian|ubuntu) ;;
-    *)
-        printf "error: this server runs '%s', which is not supported here. Remote updates need Debian or Ubuntu.\n" "${ID:-unknown}" >&2
-        exit 1
-        ;;
-esac
-printf '[dry-run] apt-get update\n'
-printf '[dry-run] apt-get -y upgrade -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold\n'
-printf 'Preview complete: no changes were made.\n'
+EOF
+    declare -f remote_vps_os_supported
+    cat <<'EOF'
+if ! remote_vps_os_supported "${ID:-}" "${ID_LIKE:-}"; then
+    printf "error: this server runs '%s', which is not supported here. Remote updates need Debian or Ubuntu.\n" "${ID:-unknown}" >&2
+    exit 1
+fi
+printf '==> Checking available upgrades (read-only simulation; package lists are not refreshed)\n'
+sim_rc=0
+sim=$(LC_ALL=C apt-get -s upgrade 2>&1) || sim_rc=$?
+if (( sim_rc != 0 )); then
+    printf 'error: could not check available upgrades (apt-get -s upgrade exited %d).\n' "$sim_rc" >&2
+    printf '%s\n' "$sim" >&2
+    exit "$sim_rc"
+fi
+inst_lines=$(printf '%s\n' "$sim" | sed -n '/^Inst /p')
+if [[ -n $inst_lines ]]; then
+    printf 'Packages that would be upgraded:\n'
+    printf '%s\n' "$inst_lines" | sed 's/^Inst /  /'
+else
+    printf 'No package upgrades are pending in the current package lists.\n'
+fi
+printf 'Preview complete: no changes were made. Use "Install updates" to refresh package lists and upgrade.\n'
 EOF
 }
 
 remote_vps_set_compat() {
-    local id=${REMOTE_VPS_OS_ID,,} like=${REMOTE_VPS_OS_ID_LIKE,,}
     REMOTE_VPS_COMPAT_OK=0
-    case $id in
-        debian|ubuntu) REMOTE_VPS_COMPAT_OK=1 ;;
-        *)
-            if [[ " $like " == *" debian "* || " $like " == *" ubuntu "* ]]; then
-                REMOTE_VPS_COMPAT_OK=1
-            fi
-            ;;
-    esac
+    if remote_vps_os_supported "$REMOTE_VPS_OS_ID" "$REMOTE_VPS_OS_ID_LIKE"; then
+        REMOTE_VPS_COMPAT_OK=1
+    fi
     if (( REMOTE_VPS_COMPAT_OK )); then
         REMOTE_VPS_COMPAT_TEXT="Debian/Ubuntu"
         REMOTE_VPS_COMPAT_MARK=$UI_MARK_OK

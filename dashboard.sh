@@ -81,6 +81,21 @@ fail_action() {
     pause_return
 }
 
+finish_action_failure() {
+    local rc=$1
+    DASHBOARD_NOTICE="Action failed (exit code ${rc}). Review the messages above, then try again."
+}
+
+run_dashboard_action() {
+    local rc=0
+    run_cmd_interactive "$@" || rc=$?
+    if (( rc != 0 )); then
+        finish_action_failure "$rc"
+        return "$rc"
+    fi
+    return 0
+}
+
 require_script() {
     local path=$1 label=$2
     if [[ ! -f $path || -L $path || ! -r $path ]]; then
@@ -163,16 +178,18 @@ leave_dashboard() {
 action_verify_fedora() {
     require_script "$FEDORA_VERIFY_SCRIPT" "Fedora verification script" || return 0
     ui_begin_action "Check Fedora desktop setup"
-    run_cmd_interactive bash "$FEDORA_VERIFY_SCRIPT"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$FEDORA_VERIFY_SCRIPT"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
 action_verify_hyprland() {
     require_script "$HYPRLAND_VERIFY_SCRIPT" "Hyprland verification script" || return 0
     ui_begin_action "Check Hyprland / DMS setup"
-    run_cmd_interactive bash "$HYPRLAND_VERIFY_SCRIPT"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$HYPRLAND_VERIFY_SCRIPT"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
@@ -205,15 +222,16 @@ action_verify_vps() {
         return 0
     fi
     ui_begin_action "Check VPS security toolset (using the ${source_label}, as user ${VPS_HUNTER_USER})"
-    run_cmd_interactive runuser -u "$VPS_HUNTER_USER" -- env \
+    if run_dashboard_action runuser -u "$VPS_HUNTER_USER" -- env \
         "HOME=$hunter_home" \
         "USER=$VPS_HUNTER_USER" \
         "LOGNAME=$VPS_HUNTER_USER" \
         "PATH=/usr/local/bin:/usr/local/go/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin" \
         "LANG=C.UTF-8" \
         "LC_ALL=C.UTF-8" \
-        bash --noprofile --norc "$verify_target" --verify
-    NEED_RESCAN=1
+        bash --noprofile --norc "$verify_target" --verify; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
@@ -222,11 +240,12 @@ action_parity() {
     require_executable "$CHECK_PARITY_SCRIPT" "version-match check script" || return 0
     if [[ $mode == strict ]]; then
         ui_begin_action "Check that desktop and server versions match (strict)"
-        run_cmd_interactive bash "$CHECK_PARITY_SCRIPT" --strict
+        run_dashboard_action bash "$CHECK_PARITY_SCRIPT" --strict || true
     else
         ui_begin_action "Check that desktop and server versions match"
-        run_cmd_interactive bash "$CHECK_PARITY_SCRIPT"
-        NEED_RESCAN=1
+        if run_dashboard_action bash "$CHECK_PARITY_SCRIPT"; then
+            NEED_RESCAN=1
+        fi
     fi
     pause_return
 }
@@ -236,10 +255,10 @@ action_updates() {
     require_executable "$CHECK_UPDATES_SCRIPT" "newer-version check script" || return 0
     if [[ $mode == strict ]]; then
         ui_begin_action "Check for newer tool versions (strict)"
-        run_cmd_interactive bash "$CHECK_UPDATES_SCRIPT" --strict
+        run_dashboard_action bash "$CHECK_UPDATES_SCRIPT" --strict || true
     else
         ui_begin_action "Check for newer tool versions"
-        run_cmd_interactive bash "$CHECK_UPDATES_SCRIPT"
+        run_dashboard_action bash "$CHECK_UPDATES_SCRIPT" || true
     fi
     pause_return
 }
@@ -254,11 +273,11 @@ action_system_update_preview() {
     if [[ $TARGET == fedora ]]; then
         require_script "$FEDORA_SYSTEM_UPDATE_SCRIPT" "Fedora system update script" || return 0
         ui_begin_action "Preview Fedora updates (no changes)"
-        run_cmd_interactive bash "$FEDORA_SYSTEM_UPDATE_SCRIPT" --dry-run
+        run_dashboard_action bash "$FEDORA_SYSTEM_UPDATE_SCRIPT" --dry-run || true
     elif [[ $TARGET == vps ]]; then
         require_script "$INSTALL_VPS_SCRIPT" "VPS installer" || return 0
         ui_begin_action "Preview VPS updates (no changes)"
-        run_cmd_interactive bash "$INSTALL_VPS_SCRIPT" --dry-run --yes --only update
+        run_dashboard_action bash "$INSTALL_VPS_SCRIPT" --dry-run --yes --only update || true
     else
         fail_action "System updates are not available for ${TARGET_LABEL}."
         return 0
@@ -284,18 +303,21 @@ action_system_update_apply() {
         return 0
     fi
     if [[ $TARGET == fedora ]]; then
-        run_cmd_interactive bash "$FEDORA_SYSTEM_UPDATE_SCRIPT"
+        if run_dashboard_action bash "$FEDORA_SYSTEM_UPDATE_SCRIPT"; then
+            NEED_RESCAN=1
+        fi
     else
-        run_cmd_interactive bash "$INSTALL_VPS_SCRIPT" --yes --only update
+        if run_dashboard_action bash "$INSTALL_VPS_SCRIPT" --yes --only update; then
+            NEED_RESCAN=1
+        fi
     fi
-    NEED_RESCAN=1
     pause_return
 }
 
 action_fedora_preview() {
     require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
     ui_begin_action "Preview Fedora desktop setup (no changes)"
-    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --dry-run --update --yes
+    run_dashboard_action bash "$INSTALL_FEDORA_SCRIPT" --dry-run --update --yes || true
     pause_return
 }
 
@@ -307,15 +329,16 @@ action_fedora_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$INSTALL_FEDORA_SCRIPT"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
 action_fedora_gnome_preview() {
     require_script "$INSTALL_FEDORA_SCRIPT" "Fedora installer" || return 0
     ui_begin_action "Preview GNOME desktop setup (no changes)"
-    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --dry-run --gnome --update --yes
+    run_dashboard_action bash "$INSTALL_FEDORA_SCRIPT" --dry-run --gnome --update --yes || true
     pause_return
 }
 
@@ -327,15 +350,16 @@ action_fedora_gnome_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive bash "$INSTALL_FEDORA_SCRIPT" --gnome
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$INSTALL_FEDORA_SCRIPT" --gnome; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
 action_hyprland_preview() {
     require_script "$INSTALL_HYPRLAND_SCRIPT" "Hyprland installer" || return 0
     ui_begin_action "Preview Hyprland / DMS setup (no changes)"
-    run_cmd_interactive bash "$INSTALL_HYPRLAND_SCRIPT" --dry-run --update --yes
+    run_dashboard_action bash "$INSTALL_HYPRLAND_SCRIPT" --dry-run --update --yes || true
     pause_return
 }
 
@@ -347,8 +371,9 @@ action_hyprland_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive bash "$INSTALL_HYPRLAND_SCRIPT"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$INSTALL_HYPRLAND_SCRIPT"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
@@ -362,10 +387,11 @@ run_pentest() {
             DASHBOARD_NOTICE="Cancelled: no changes were made."
             return 0
         fi
-        run_cmd_interactive bash "$PENTEST_SCRIPT" "$@"
-        NEED_RESCAN=1
+        if run_dashboard_action bash "$PENTEST_SCRIPT" "$@"; then
+            NEED_RESCAN=1
+        fi
     else
-        run_cmd_interactive bash "$PENTEST_SCRIPT" --dry-run "$@"
+        run_dashboard_action bash "$PENTEST_SCRIPT" --dry-run "$@" || true
     fi
     pause_return
 }
@@ -410,7 +436,7 @@ action_harden_status() {
     require_script "$HARDEN_SSH_SCRIPT" "SSH hardening script" || return 0
     require_target_user || return 0
     ui_begin_action "Show SSH / remote login security status for ${TARGET_USER_NAME}"
-    run_cmd_interactive bash "$HARDEN_SSH_SCRIPT" status --user "$TARGET_USER_NAME"
+    run_dashboard_action bash "$HARDEN_SSH_SCRIPT" status --user "$TARGET_USER_NAME" || true
     pause_return
 }
 
@@ -419,8 +445,8 @@ action_harden_preview() {
     require_script "$HARDEN_SSH_SCRIPT" "SSH hardening script" || return 0
     require_target_user || return 0
     ui_begin_action "Preview ${label} remote login changes (no changes)"
-    run_cmd_interactive bash "$HARDEN_SSH_SCRIPT" full \
-        --mode "$mode" --user "$TARGET_USER_NAME" --dry-run
+    run_dashboard_action bash "$HARDEN_SSH_SCRIPT" full \
+        --mode "$mode" --user "$TARGET_USER_NAME" --dry-run || true
     pause_return
 }
 
@@ -438,9 +464,10 @@ action_harden_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive bash "$HARDEN_SSH_SCRIPT" full \
-        --mode "$mode" --user "$TARGET_USER_NAME"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$HARDEN_SSH_SCRIPT" full \
+        --mode "$mode" --user "$TARGET_USER_NAME"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
@@ -469,16 +496,17 @@ action_remote_vps_connect() {
 
 action_remote_vps_verify() {
     ui_begin_action "Check the VPS security toolset (${REMOTE_VPS_USER}@${REMOTE_VPS_HOST})"
-    ui_note "Runs the saved VPS verification script as the restricted 'hunter' user. No files are changed."
-    run_cmd_interactive remote_vps_exec_stream "$(remote_vps_build_verify_script)"
-    REMOTE_VPS_NEED_SCAN=1
+    ui_note "Runs the saved VPS verification script as the restricted 'hunter' user. No system configuration is changed; a verification report/log is saved for hunter."
+    if run_dashboard_action remote_vps_exec_stream "$(remote_vps_build_verify_script)"; then
+        REMOTE_VPS_NEED_SCAN=1
+    fi
     pause_return
 }
 
 action_remote_vps_update_preview() {
     ui_begin_action "Preview VPS updates (no changes)"
-    ui_note "Shows what would be upgraded on ${REMOTE_VPS_USER}@${REMOTE_VPS_HOST} (port ${REMOTE_VPS_PORT})."
-    run_cmd_interactive remote_vps_exec_stream "$(remote_vps_build_update_preview_script)"
+    ui_note "Runs a read-only upgrade simulation on ${REMOTE_VPS_USER}@${REMOTE_VPS_HOST} (port ${REMOTE_VPS_PORT}) using its current package lists; nothing is refreshed or changed."
+    run_dashboard_action remote_vps_exec_stream "$(remote_vps_build_update_preview_script)" || true
     pause_return
 }
 
@@ -489,8 +517,9 @@ action_remote_vps_update_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive remote_vps_exec_stream "$(remote_vps_build_update_script)"
-    REMOTE_VPS_NEED_SCAN=1
+    if run_dashboard_action remote_vps_exec_stream "$(remote_vps_build_update_script)"; then
+        REMOTE_VPS_NEED_SCAN=1
+    fi
     pause_return
 }
 
@@ -503,22 +532,23 @@ run_vps_confirmed() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive bash "$INSTALL_VPS_SCRIPT" "$@"
-    NEED_RESCAN=1
+    if run_dashboard_action bash "$INSTALL_VPS_SCRIPT" "$@"; then
+        NEED_RESCAN=1
+    fi
     pause_return
 }
 
 action_vps_list() {
     require_script "$INSTALL_VPS_SCRIPT" "VPS installer" || return 0
     ui_begin_action "Show VPS install stages and tool versions"
-    run_cmd_interactive bash "$INSTALL_VPS_SCRIPT" --list
+    run_dashboard_action bash "$INSTALL_VPS_SCRIPT" --list || true
     pause_return
 }
 
 action_vps_preview() {
     require_script "$INSTALL_VPS_SCRIPT" "VPS installer" || return 0
     ui_begin_action "Preview VPS security toolset install (no changes)"
-    run_cmd_interactive bash "$INSTALL_VPS_SCRIPT" --dry-run --yes
+    run_dashboard_action bash "$INSTALL_VPS_SCRIPT" --dry-run --yes || true
     pause_return
 }
 
@@ -572,7 +602,7 @@ action_prune_preview() {
     if (( ${#dirs[@]} == 0 )); then
         printf '  No log directories were found, so there is nothing to clean up.\n'
     else
-        run_cmd_interactive run_prune_logs --dry-run "${dirs[@]}"
+        run_dashboard_action run_prune_logs --dry-run "${dirs[@]}" || true
     fi
     pause_return
 }
@@ -596,7 +626,7 @@ action_prune_apply() {
         DASHBOARD_NOTICE="Cancelled: no changes were made."
         return 0
     fi
-    run_cmd_interactive run_prune_logs --apply "${dirs[@]}"
+    run_dashboard_action run_prune_logs --apply "${dirs[@]}" || true
     pause_return
 }
 
@@ -876,8 +906,8 @@ submenu_remote_vps() {
         draw_remote_vps_page
         if ! ui_menu_select "VPS over SSH · ${REMOTE_VPS_USER}@${REMOTE_VPS_HOST}" \
             "Refresh remote status|Check packages, tools, wordlists, and the last report again" \
-            "Verify VPS toolset|Check the saved VPS installer and save a verification report" \
-            "Preview updates (no changes)|Show which packages would be upgraded on the VPS" \
+            "Verify VPS toolset|Check the saved VPS installer and save a verification report/log" \
+            "Preview updates (no changes)|Show which packages would be upgraded from current package lists; changes nothing" \
             "Install updates|Confirm first; updates installed packages on the VPS" \
             "$UI_BACK_LABEL|Disconnect and return to main menu"; then
             DASHBOARD_NOTICE="Disconnected from ${REMOTE_VPS_USER}@${REMOTE_VPS_HOST}. Connection details were cleared."

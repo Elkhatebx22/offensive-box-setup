@@ -42,6 +42,189 @@ apply_gsettings() {
     gnome_apply_settings "$1" "$2" "$3"
 }
 
+gvariant_string() {
+    # Quote a value as a GVariant text-mode string literal.
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\'/\\\'}
+    printf "'%s'" "$value"
+}
+
+gnome_binding_normalize() {
+    # Normalize a GNOME accelerator for conflict comparison: modifier aliases
+    # and order are canonicalized and the key name is lowercased.
+    local rest=${1,,} tok key
+    local ctrl=0 alt=0 shift=0 super=0
+    local -a extra=()
+    while [[ $rest =~ ^\<([^>]+)\>(.*)$ ]]; do
+        tok=${BASH_REMATCH[1]}
+        rest=${BASH_REMATCH[2]}
+        case $tok in
+            primary|ctrl|control) ctrl=1 ;;
+            alt|mod1) alt=1 ;;
+            shift) shift=1 ;;
+            super|mod4) super=1 ;;
+            *) extra+=("$tok") ;;
+        esac
+    done
+    key=$rest
+    local out=""
+    (( ctrl )) && out+='ctrl+'
+    (( alt )) && out+='alt+'
+    (( shift )) && out+='shift+'
+    (( super )) && out+='super+'
+    if (( ${#extra[@]} )); then
+        for tok in "${extra[@]}"; do out+="${tok}+"; done
+    fi
+    printf '%s%s\n' "$out" "$key"
+}
+
+gnome_binding_is_reserved() {
+    # True when a chord collides with stock GNOME, GPaste, Dash to Dock or
+    # other keys the repo intentionally leaves alone (docs/gnome-shortcuts.md).
+    local norm
+    norm=$(gnome_binding_normalize "$1")
+    case $norm in
+        super+v|super+m|super+q) return 0 ;;
+        super+[0-9]|ctrl+super+[0-9]|shift+super+[0-9]) return 0 ;;
+        super+left|super+right|super+up|super+down) return 0 ;;
+        super+d|super+h|super+l|super+p|super+s|super+a) return 0 ;;
+        super+n|super+o|super+space|super+escape) return 0 ;;
+        alt+f2|print) return 0 ;;
+        ctrl+alt+*) return 0 ;;
+    esac
+    return 1
+}
+
+gnome_custom_keybinding_path() {
+    # Stable custom-keybinding path for a repo-managed shortcut id.
+    # Underscores only: dconf/GSettings paths must be D-Bus-safe.
+    local id=$1
+    printf '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_%s/' "$id"
+}
+
+gnome_custom_keybinding_schema() {
+    local id=$1
+    printf 'org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:%s' \
+        "$(gnome_custom_keybinding_path "$id")"
+}
+
+gnome_apply_custom_keybindings() {
+    # gnome_apply_custom_keybindings <id> <name> <command> <binding> [...]
+    # Creates/updates repo-managed custom shortcuts and registers their stable
+    # paths in custom-keybindings while preserving every existing user entry.
+    (( $# % 4 == 0 )) || die "gnome_apply_custom_keybindings: expected id/name/command/binding groups"
+    (( $# > 0 )) || return 0
+
+    local media_schema=org.gnome.settings-daemon.plugins.media-keys
+    local id name command binding schema path
+    local current merged add_json='[' sep=''
+    local -a paths=()
+
+    if (( DRY_RUN )); then
+        while (( $# )); do
+            id=$1 name=$2 command=$3 binding=$4
+            shift 4
+            info "[dry-run] would set GNOME custom shortcut '${name}' (${binding}): ${command}"
+            _log_write "DRYRUN GNOME custom shortcut ${id}: ${binding} -> ${command}"
+        done
+        return 0
+    fi
+
+    [[ -n ${TARGET_USER:-} && -n ${TARGET_HOME:-} ]] \
+        || die "gnome_apply_custom_keybindings: target user context is not initialized"
+
+    while (( $# )); do
+        id=$1 name=$2 command=$3 binding=$4
+        shift 4
+        schema=$(gnome_custom_keybinding_schema "$id")
+        path=$(gnome_custom_keybinding_path "$id")
+        paths+=("$path")
+        gnome_apply_settings \
+            "$schema" name "$(gvariant_string "$name")" \
+            "$schema" command "$(gvariant_string "$command")" \
+            "$schema" binding "$(gvariant_string "$binding")"
+    done
+
+    for path in "${paths[@]}"; do
+        add_json+="${sep}'${path}'"
+        sep=', '
+    done
+    add_json+=']'
+
+    current=$(gnome_get_gsettings "$media_schema" custom-keybindings || true)
+    merged=$(merge_gsettings_list_value "${current:-[]}" "$add_json" "[]")
+    apply_gsettings "$media_schema" custom-keybindings "$merged"
+}
+
+gnome_apply_run_or_raise_shortcuts() {
+    # gnome_apply_run_or_raise_shortcuts <conf-file> <entry> [...]
+    # Each entry is a run-or-raise line: shortcut,command,[wm_class],[title].
+    # Writes a marked repo-managed block and preserves other user entries.
+    local conf=$1
+    shift
+    (( $# > 0 )) || return 0
+    [[ $conf == /* ]] || die "gnome_apply_run_or_raise_shortcuts: config path must be absolute: $conf"
+    [[ -L $conf ]] && die "Refusing symlinked run-or-raise config: $conf"
+    [[ ! -e $conf || -f $conf ]] \
+        || die "run-or-raise config exists and is not a regular file: $conf"
+
+    if (( DRY_RUN )); then
+        local entry
+        for entry in "$@"; do
+            info "[dry-run] would set run-or-raise shortcut: $entry"
+            _log_write "DRYRUN run-or-raise shortcut: $entry"
+        done
+        return 0
+    fi
+
+    [[ -n ${TARGET_USER:-} && -n ${TARGET_HOME:-} ]] \
+        || die "gnome_apply_run_or_raise_shortcuts: target user context is not initialized"
+
+    local current="" existing merged
+    if [[ -f $conf ]]; then
+        current=$(run_as_user_capture cat "$conf" || true)
+    fi
+    merged=$(python3 - "$current" "$@" <<'PY'
+import sys
+
+current = sys.argv[1]
+entries = list(sys.argv[2:])
+begin = "# >>> offensive-box-setup run-or-raise >>>"
+end = "# <<< offensive-box-setup run-or-raise <<<"
+lines = current.splitlines()
+
+begin_i = end_i = None
+for i, line in enumerate(lines):
+    if line == begin and begin_i is None:
+        begin_i = i
+    elif line == end and begin_i is not None:
+        end_i = i
+        break
+
+if begin_i is not None and end_i is not None:
+    out = lines[:begin_i] + [begin, *entries, end] + lines[end_i + 1 :]
+else:
+    out = list(lines)
+    if out and out[-1].strip() != "":
+        out.append("")
+    out.extend([begin, *entries, end])
+
+sys.stdout.write("\n".join(out) + "\n")
+PY
+)
+    if [[ -f $conf ]]; then
+        existing=$(run_as_user_capture cat "$conf" || true)
+        if [[ $existing == "$merged" ]]; then
+            ok "run-or-raise shortcuts already up to date: $conf"
+            return 0
+        fi
+    fi
+    ensure_owned_dir "$(dirname "$conf")"
+    install_user_from_stdin "$conf" 0644 <<< "$merged"
+    ok "Installed run-or-raise shortcuts: $conf"
+}
+
 gnome_enable_extension() {
     # gnome_enable_extension <uuid> — enabled-extensions += uuid, disabled -= uuid
     # Reads both lists and writes both back in one target-user process.
@@ -93,6 +276,9 @@ raw, add_raw, remove_raw = sys.argv[1], sys.argv[2], sys.argv[3]
 
 
 def parse(value):
+    value = value.strip()
+    if value.startswith("@") and " " in value:
+        value = value.split(None, 1)[1]
     try:
         items = ast.literal_eval(value)
     except Exception:

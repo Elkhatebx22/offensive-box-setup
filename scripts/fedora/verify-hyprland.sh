@@ -157,6 +157,10 @@ main() {
         test -f "$target_home/.config/hypr/hypridle.conf"
     soft_check "hypridle locks via DMS" \
         grep -qs 'dms ipc call lock lock' "$target_home/.config/hypr/hypridle.conf"
+    soft_check "autostart leaves MPRIS to DMS (no playerctld proxy)" \
+        bash -c "[[ -f '$target_home/.config/hypr/autostart.lua' ]] && ! grep -qE '^[[:space:]]*hl\\.exec_cmd\\([^)]*playerctld' '$target_home/.config/hypr/autostart.lua'"
+    soft_check "legacy playerctld MPRIS proxy not running" \
+        bash -c "! pgrep -u '$TARGET_UID' -x playerctld >/dev/null 2>&1"
     soft_check "Dux Files is default directory handler" \
         user_default_fm_is_dfiles
     soft_check "Dux Files portal file chooser configured for Hyprland" \

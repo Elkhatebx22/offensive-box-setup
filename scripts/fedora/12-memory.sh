@@ -15,7 +15,9 @@ set -euo pipefail
 DRY_RUN=0
 
 # shellcheck source=../../lib/fedora/common.sh
-source "$(dirname "$(readlink -f "$0")")/../../lib/fedora/common.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../lib/fedora/common.sh"
+
+FSTAB_FILE="${FSTAB_FILE:-/etc/fstab}"
 
 usage() {
     cat <<EOF
@@ -38,13 +40,15 @@ Intentionally NOT changed:
 EOF
 }
 
-for a in "$@"; do
-    case $a in
-        --dry-run) DRY_RUN=1 ;;
-        -h|--help) usage; exit 0 ;;
-        *) echo "Unknown option: $a" >&2; usage >&2; exit 1 ;;
-    esac
-done
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    for a in "$@"; do
+        case $a in
+            --dry-run) DRY_RUN=1 ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "Unknown option: $a" >&2; usage >&2; exit 1 ;;
+        esac
+    done
+fi
 
 set_uresourced_config() {
     local out line
@@ -278,47 +282,145 @@ ensure_swapfile() {
     fi
 }
 
-ensure_fstab_entry() {
-    local backup="/etc/fstab.bak-12-memory"
-    if awk -v p="$SWAPFILE" '$1 == p { found=1 } END { exit !found }' /etc/fstab; then
-        ok "/etc/fstab already references ${SWAPFILE}."
-        if ! awk -v p="$SWAPFILE" -v want="pri=${SWAP_PRIORITY}" '
-            $1 == p {
-                n = split($4, opts, ",")
-                for (i = 1; i <= n; i++) if (opts[i] == want) ok = 1
+_fstab_swap_priority_state() {
+    # 0: all matching entries have pri=$SWAP_PRIORITY; 1: one lacks it;
+    # 2: no matching entry; 3: malformed matching entry.
+    local fstab=$1 swapfile=$2 want="pri=${SWAP_PRIORITY}"
+    awk -v p="$swapfile" -v want="$want" '
+        function has_priority(opts,    n, parts, i) {
+            n = split(opts, parts, ",")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] == want) return 1
             }
-            END { exit !ok }
-        ' /etc/fstab; then
-            warn "Existing /etc/fstab entry for ${SWAPFILE} does not set pri=${SWAP_PRIORITY}; leaving it unchanged."
+            return 0
+        }
+        $1 == p {
+            found = 1
+            if (NF < 4) malformed = 1
+            else if (!has_priority($4)) missing = 1
+        }
+        END {
+            if (malformed) exit 3
+            if (!found) exit 2
+            if (missing) exit 1
+            exit 0
+        }
+    ' "$fstab"
+}
+
+_fstab_write_swap_priority() {
+    local fstab=$1 swapfile=$2 want="pri=${SWAP_PRIORITY}"
+    awk -v p="$swapfile" -v want="$want" '
+        function with_priority(opts,    n, parts, i, out) {
+            n = split(opts, parts, ",")
+            out = ""
+            for (i = 1; i <= n; i++) {
+                if (parts[i] == "" || parts[i] ~ /^pri=/) continue
+                out = (out == "" ? parts[i] : out "," parts[i])
+            }
+            return (out == "" ? want : out "," want)
+        }
+        $1 == p {
+            if (NF < 4) {
+                malformed = 1
+                next
+            }
+            $4 = with_priority($4)
+        }
+        { print }
+        END { if (malformed) exit 3 }
+    ' "$fstab"
+}
+
+ensure_fstab_entry() {
+    local fstab=$FSTAB_FILE
+    local backup="${fstab}.bak-12-memory"
+    local state=0
+    [[ -L $fstab ]] && die "Refusing symlinked fstab path: ${fstab}"
+    [[ -f $fstab ]] || die "Missing fstab file: ${fstab}"
+    _fstab_swap_priority_state "$fstab" "$SWAPFILE" || state=$?
+
+    case $state in
+        0)
+            ok "${fstab} already references ${SWAPFILE} with pri=${SWAP_PRIORITY}."
+            return 0
+            ;;
+        1)
+            if [[ $DRY_RUN == 1 ]]; then
+                info "[dry-run] would repair ${fstab} entry for ${SWAPFILE}: set pri=${SWAP_PRIORITY}"
+                _log_write "DRYRUN repair ${fstab} entry for ${SWAPFILE} with pri=${SWAP_PRIORITY}"
+                return 0
+            fi
+            ;;
+        2)
+            if [[ $DRY_RUN == 1 ]]; then
+                info "[dry-run] would add to ${fstab}: ${FSTAB_ENTRY}"
+                _log_write "DRYRUN append ${fstab}: ${FSTAB_ENTRY}"
+                return 0
+            fi
+            ;;
+        3)
+            die "Malformed ${fstab} entry for ${SWAPFILE}; refusing to enforce pri=${SWAP_PRIORITY}."
+            ;;
+        *)
+            die "Could not inspect ${fstab} for ${SWAPFILE} (status ${state})."
+            ;;
+    esac
+
+    [[ -L $backup ]] && die "Refusing symlinked fstab backup path: ${backup}"
+    local dir tmp backup_created=1
+    dir=$(dirname "$fstab")
+    tmp=$(mktemp "${dir}/.fstab.12-memory.XXXXXX") || die "mktemp failed for ${fstab}"
+    if ! cp -a "$fstab" "$tmp"; then
+        rm -f "$tmp"
+        die "Failed to stage ${fstab} update."
+    fi
+    if (( state == 1 )); then
+        if ! _fstab_write_swap_priority "$fstab" "$SWAPFILE" > "$tmp"; then
+            rm -f "$tmp"
+            die "Failed to stage ${fstab} priority repair."
         fi
-        return 0
+    else
+        if [[ -s $tmp && $(tail -c 1 "$tmp" | wc -l) -eq 0 ]]; then
+            if ! printf '\n' >> "$tmp"; then
+                rm -f "$tmp"
+                die "Failed to stage ${fstab} update."
+            fi
+        fi
+        if ! printf '%s\n' "$FSTAB_ENTRY" >> "$tmp"; then
+            rm -f "$tmp"
+            die "Failed to stage ${fstab} entry."
+        fi
     fi
 
-    if [[ $DRY_RUN == 1 ]]; then
-        info "[dry-run] would add to /etc/fstab: ${FSTAB_ENTRY}"
-        _log_write "DRYRUN append /etc/fstab: ${FSTAB_ENTRY}"
-        return 0
+    local staged_state=0
+    _fstab_swap_priority_state "$tmp" "$SWAPFILE" || staged_state=$?
+    if (( staged_state != 0 )); then
+        rm -f "$tmp"
+        die "Staged ${fstab} update did not enforce pri=${SWAP_PRIORITY}."
     fi
 
-    [[ -L /etc/fstab ]] && die "Refusing symlinked /etc/fstab"
-    if [[ ! -e $backup ]]; then
-        run cp -a /etc/fstab "$backup"
-        ok "Backed up /etc/fstab to ${backup}."
-    fi
-    local tmp
-    tmp=$(mktemp /etc/.fstab.12-memory.XXXXXX) || die "mktemp failed for /etc/fstab"
-    if ! cp -a /etc/fstab "$tmp"; then
+    if [[ -e $backup ]]; then
+        backup_created=0
+    elif ! cp -a "$fstab" "$backup"; then
         rm -f "$tmp"
-        die "Failed to stage /etc/fstab update."
+        die "Failed to back up ${fstab} to ${backup}."
+    else
+        info "Backed up ${fstab} to ${backup}."
     fi
-    if [[ -s $tmp && $(tail -c 1 "$tmp" | wc -l) -eq 0 ]]; then
-        printf '\n' >> "$tmp"
-    fi
-    if ! printf '%s\n' "$FSTAB_ENTRY" >> "$tmp" || ! mv -f "$tmp" /etc/fstab; then
+
+    if ! mv -f "$tmp" "$fstab"; then
         rm -f "$tmp"
-        die "Failed to atomically update /etc/fstab."
+        if (( backup_created )); then
+            rm -f "$backup"
+        fi
+        die "Failed to atomically update ${fstab}."
     fi
-    ok "Added fstab entry: ${FSTAB_ENTRY}"
+    if (( state == 1 )); then
+        ok "Updated ${fstab} entry for ${SWAPFILE} with pri=${SWAP_PRIORITY}."
+    else
+        ok "Added fstab entry: ${FSTAB_ENTRY}"
+    fi
     run systemctl daemon-reload
 }
 
@@ -395,4 +497,6 @@ main() {
     info "Check anytime with: sudo ${SCRIPTS_DIR}/99-verify.sh"
 }
 
-main "$@"
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    main "$@"
+fi

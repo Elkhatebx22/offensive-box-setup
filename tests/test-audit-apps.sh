@@ -615,6 +615,319 @@ check_contains "history unavailable message" "$nohist_out" "dnf5 transaction his
 check_succeeds "audit --help exits 0" bash "$AUDIT_SCRIPT" --help
 
 # -----------------------------------------------------------------------------
+section "unit: local-apps installer contracts"
+# -----------------------------------------------------------------------------
+
+# shellcheck source=../lib/fedora/local-apps-install.sh
+source "$REPO_ROOT/lib/fedora/local-apps-install.sh"
+
+TARGET_USER=$(id -un)
+TARGET_GROUP=$(id -gn)
+TARGET_UID=$(id -u)
+DRY_RUN=0
+CURRENT_LOG=""
+
+codex_src="$WORK/codex-src"
+mkdir -p "$codex_src/bin" "$codex_src/codex-path" "$codex_src/codex-resources"
+printf '{"name":"codex-test"}\n' > "$codex_src/codex-package.json"
+printf '#!/bin/sh\nexit 0\n' > "$codex_src/bin/codex"
+printf '#!/bin/sh\nexit 0\n' > "$codex_src/bin/codex-code-mode-host"
+printf '#!/bin/sh\nexit 0\n' > "$codex_src/bin/codex-exec-server"
+printf '#!/bin/sh\nexit 0\n' > "$codex_src/codex-path/rg"
+printf '#!/bin/sh\nexit 0\n' > "$codex_src/codex-resources/bwrap"
+codex_bin_sha=$(sha256sum "$codex_src/bin/codex" | awk '{print $1}')
+
+cat > "$WORK/codex-test.ini" <<EOF
+[codex]
+version=9.9.9
+target=x86_64-unknown-linux-musl
+url=https://example.invalid/codex.tar.gz
+sha256=$(printf '%064d' 0)
+binary_sha256=$codex_bin_sha
+install_rel=.codex/packages/standalone
+bins=codex
+EOF
+
+tar -C "$codex_src" -czf "$WORK/codex-full.tar.gz" \
+    codex-package.json bin codex-path codex-resources
+
+make_codex_archive() {
+    local out=$1 omit=${2:-} tmp
+    tmp=$(mktemp -d "$WORK/codex-variant.XXXXXX")
+    cp -a "$codex_src/." "$tmp/"
+    if [[ -n $omit ]]; then
+        rm -f -- "$tmp/$omit"
+    fi
+    tar -C "$tmp" -czf "$out" codex-package.json bin codex-path codex-resources
+    rm -rf -- "$tmp"
+}
+make_codex_archive "$WORK/codex-missing-exec.tar.gz" bin/codex-exec-server
+make_codex_archive "$WORK/codex-missing-bwrap.tar.gz" codex-resources/bwrap
+
+make_codex_installed_fixture() {
+    local home=$1 omit=${2:-} standalone release
+    standalone="$home/.codex/packages/standalone"
+    release="$standalone/releases/9.9.9-x86_64-unknown-linux-musl"
+    mkdir -p "$release/bin" "$release/codex-path" "$release/codex-resources" \
+        "$home/.local/bin"
+    printf '{"name":"codex-test"}\n' > "$release/codex-package.json"
+    install -m 0755 "$codex_src/bin/codex" "$release/bin/codex"
+    install -m 0755 "$codex_src/bin/codex-code-mode-host" "$release/bin/codex-code-mode-host"
+    install -m 0755 "$codex_src/bin/codex-exec-server" "$release/bin/codex-exec-server"
+    install -m 0755 "$codex_src/codex-path/rg" "$release/codex-path/rg"
+    install -m 0755 "$codex_src/codex-resources/bwrap" "$release/codex-resources/bwrap"
+    if [[ -n $omit ]]; then
+        rm -f -- "$release/$omit"
+    fi
+    ln -s bin/codex "$release/codex"
+    ln -s "$release" "$standalone/current"
+    ln -s "$standalone/current/bin/codex" "$home/.local/bin/codex"
+}
+
+codex_fixture_ok="$WORK/codex-installed-ok"
+make_codex_installed_fixture "$codex_fixture_ok"
+codex_standalone_ok="$codex_fixture_ok/.codex/packages/standalone"
+codex_release_ok="$codex_standalone_ok/releases/9.9.9-x86_64-unknown-linux-musl"
+check_succeeds "codex_installed accepts a complete release tree" \
+    codex_installed "$codex_standalone_ok" "$codex_release_ok" "$codex_bin_sha" \
+    "$codex_standalone_ok/current" "$codex_fixture_ok/.local/bin/codex"
+
+codex_fixture_no_exec="$WORK/codex-installed-no-exec"
+make_codex_installed_fixture "$codex_fixture_no_exec" bin/codex-exec-server
+codex_standalone_no_exec="$codex_fixture_no_exec/.codex/packages/standalone"
+codex_release_no_exec="$codex_standalone_no_exec/releases/9.9.9-x86_64-unknown-linux-musl"
+check_fails "codex_installed rejects a release missing codex-exec-server" \
+    codex_installed "$codex_standalone_no_exec" "$codex_release_no_exec" "$codex_bin_sha" \
+    "$codex_standalone_no_exec/current" "$codex_fixture_no_exec/.local/bin/codex"
+
+codex_fixture_no_bwrap="$WORK/codex-installed-no-bwrap"
+make_codex_installed_fixture "$codex_fixture_no_bwrap" codex-resources/bwrap
+codex_standalone_no_bwrap="$codex_fixture_no_bwrap/.codex/packages/standalone"
+codex_release_no_bwrap="$codex_standalone_no_bwrap/releases/9.9.9-x86_64-unknown-linux-musl"
+check_fails "codex_installed rejects a release missing codex-resources/bwrap" \
+    codex_installed "$codex_standalone_no_bwrap" "$codex_release_no_bwrap" "$codex_bin_sha" \
+    "$codex_standalone_no_bwrap/current" "$codex_fixture_no_bwrap/.local/bin/codex"
+
+run_codex_install() {
+    local home=$1 archive=$2
+    (
+        TARGET_USER=$(id -un)
+        TARGET_GROUP=$(id -gn)
+        TARGET_UID=$(id -u)
+        TARGET_HOME=$home
+        LOCAL_APPS_FILE="$WORK/codex-test.ini"
+        DRY_RUN=0
+        CACHE_DIR="$home/.cache/fedora-local-apps"
+        codex_test_archive=$archive
+        fetch_verified() {
+            mkdir -p "$(dirname "$3")"
+            cp -- "$codex_test_archive" "$3"
+        }
+        install_codex
+    )
+}
+
+codex_full_home="$WORK/codex-full-home"
+mkdir -p "$codex_full_home"
+if run_codex_install "$codex_full_home" "$WORK/codex-full.tar.gz" \
+    > "$WORK/codex-install.out" 2>&1; then
+    pass "codex install accepts an archive with exec-server and bwrap"
+else
+    fail "codex install accepts an archive with exec-server and bwrap"
+fi
+check_contains "codex install reports the installed release" \
+    "$(cat "$WORK/codex-install.out")" "Installed Codex CLI 9.9.9"
+codex_full_release="$codex_full_home/.codex/packages/standalone/releases/9.9.9-x86_64-unknown-linux-musl"
+if [[ -x $codex_full_release/bin/codex-exec-server \
+    && -x $codex_full_release/codex-resources/bwrap ]]; then
+    pass "codex install marks exec-server and bwrap executable"
+else
+    fail "codex install marks exec-server and bwrap executable"
+fi
+codex_rerun_out=$(run_codex_install "$codex_full_home" "$WORK/codex-full.tar.gz" 2>&1)
+check_contains "codex install rerun is idempotent" "$codex_rerun_out" "already installed"
+
+codex_missing_exec_home="$WORK/codex-missing-exec-home"
+mkdir -p "$codex_missing_exec_home"
+check_fails "codex install rejects an archive missing bin/codex-exec-server" \
+    run_codex_install "$codex_missing_exec_home" "$WORK/codex-missing-exec.tar.gz"
+if [[ ! -e $codex_missing_exec_home/.codex/packages/standalone/releases/9.9.9-x86_64-unknown-linux-musl ]] \
+    && ! find "$codex_missing_exec_home/.codex/packages/standalone" \
+        -maxdepth 1 -name '.staging.*' -print -quit 2>/dev/null | grep -q .; then
+    pass "codex install missing exec-server leaves no release or staging tree"
+else
+    fail "codex install missing exec-server leaves no release or staging tree"
+fi
+
+codex_missing_bwrap_home="$WORK/codex-missing-bwrap-home"
+mkdir -p "$codex_missing_bwrap_home"
+check_fails "codex install rejects an archive missing codex-resources/bwrap" \
+    run_codex_install "$codex_missing_bwrap_home" "$WORK/codex-missing-bwrap.tar.gz"
+if [[ ! -e $codex_missing_bwrap_home/.codex/packages/standalone/releases/9.9.9-x86_64-unknown-linux-musl ]] \
+    && ! find "$codex_missing_bwrap_home/.codex/packages/standalone" \
+        -maxdepth 1 -name '.staging.*' -print -quit 2>/dev/null | grep -q .; then
+    pass "codex install missing bwrap leaves no release or staging tree"
+else
+    fail "codex install missing bwrap leaves no release or staging tree"
+fi
+
+# -----------------------------------------------------------------------------
+section "unit: local-app packaging details"
+# -----------------------------------------------------------------------------
+
+gtk4_script_src="$WORK/gtk4-theme-switcher-script"
+gtk4_desktop_src="$WORK/gtk4-theme-switcher.desktop"
+printf '#!/bin/sh\nexit 0\n' > "$gtk4_script_src"
+printf '[Desktop Entry]\nName=GTK4 Theme Switcher\n' > "$gtk4_desktop_src"
+gtk4_script_sha=$(sha256sum "$gtk4_script_src" | awk '{print $1}')
+gtk4_desktop_sha=$(sha256sum "$gtk4_desktop_src" | awk '{print $1}')
+cat > "$WORK/gtk4-test.ini" <<EOF
+[gnome-gtk4-theme-switcher]
+version=testver
+script_url=$gtk4_script_src
+script_sha256=$gtk4_script_sha
+desktop_url=$gtk4_desktop_src
+desktop_sha256=$gtk4_desktop_sha
+bins=gnome-theme-switcher
+desktops=org.gnome.GTK4ThemeSwitcher.desktop
+EOF
+gtk4_home="$WORK/gtk4-home"
+mkdir -p "$gtk4_home/.local/bin" "$gtk4_home/.local/share/applications"
+if (
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gtk4_home
+    LOCAL_APPS_FILE="$WORK/gtk4-test.ini"
+    CACHE_DIR="$WORK/gtk4-cache"
+    DRY_RUN=0
+    CURRENT_LOG=""
+    fetch_verified() {
+        mkdir -p "$CACHE_DIR"
+        cp -- "$1" "$3"
+    }
+    install_gnome_gtk4_theme_switcher
+) > "$WORK/gtk4-install.out" 2>&1; then
+    pass "GTK4 theme switcher installs script and desktop entry"
+else
+    fail "GTK4 theme switcher installs script and desktop entry (output: $(cat "$WORK/gtk4-install.out" 2>/dev/null || true))"
+fi
+gtk4_script_dest="$gtk4_home/.local/bin/gnome-theme-switcher"
+gtk4_desktop_dest="$gtk4_home/.local/share/applications/org.gnome.GTK4ThemeSwitcher.desktop"
+if [[ -f $gtk4_desktop_dest && ! -L $gtk4_desktop_dest ]]; then
+    check_eq "GTK4 theme switcher desktop entry is mode 0644" \
+        "$(stat -c %a "$gtk4_desktop_dest")" "644"
+else
+    fail "GTK4 theme switcher desktop entry is mode 0644 (missing)"
+fi
+if [[ -f $gtk4_script_dest && ! -L $gtk4_script_dest ]]; then
+    check_eq "GTK4 theme switcher script is mode 0755" \
+        "$(stat -c %a "$gtk4_script_dest")" "755"
+else
+    fail "GTK4 theme switcher script is mode 0755 (missing)"
+fi
+
+t3_weird_home="$WORK/t3 home 'quote' \"double\" \$dollar \`tick\` ;&*?[x]"
+t3_appimage="T3'\"\$x;\`tick\`&*?[q].AppImage"
+mkdir -p "$t3_weird_home/.t3/runtime/versions/0.1.17" \
+    "$t3_weird_home/Applications" "$t3_weird_home/.local/bin" \
+    "$t3_weird_home/.local/share/applications" "$t3_weird_home/.config/systemd/user"
+cat > "$t3_weird_home/.t3/runtime/versions/0.1.17/t3" <<'EOF'
+#!/bin/sh
+if [ -n "${T3_TEST_LOG:-}" ]; then
+    {
+        printf 'ARG=%s\n' "$@"
+    } > "$T3_TEST_LOG"
+fi
+EOF
+cat > "$t3_weird_home/Applications/$t3_appimage" <<'EOF'
+#!/bin/sh
+if [ -n "${T3_TEST_LOG:-}" ]; then
+    {
+        printf 'T3CODE_HOME=%s\n' "${T3CODE_HOME-}"
+        printf 'ARGCOUNT=%s\n' "$#"
+        printf 'ARG=%s\n' "$@"
+    } > "$T3_TEST_LOG"
+fi
+EOF
+chmod 0755 "$t3_weird_home/.t3/runtime/versions/0.1.17/t3" \
+    "$t3_weird_home/Applications/$t3_appimage"
+cat > "$WORK/t3-test.ini" <<EOF
+[t3-code]
+version=0.1.17
+service=t3code.service
+bins=t3 t3code-desktop
+desktops=t3code.desktop
+appimages=$t3_appimage
+EOF
+if (
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$t3_weird_home
+    LOCAL_APPS_FILE="$WORK/t3-test.ini"
+    DRY_RUN=0
+    CURRENT_LOG=""
+    systemctl() { return 0; }
+    install_t3_config
+) > "$WORK/t3-config.out" 2>&1; then
+    pass "T3 wrapper generation succeeds with a metacharacter path"
+else
+    fail "T3 wrapper generation succeeds with a metacharacter path (output: $(cat "$WORK/t3-config.out" 2>/dev/null || true))"
+fi
+t3_cli_wrapper="$t3_weird_home/.local/bin/t3"
+t3_desktop_wrapper="$t3_weird_home/.local/bin/t3code-desktop"
+t3_cli_log="$WORK/t3-cli.log"
+if T3_TEST_LOG="$t3_cli_log" "$t3_cli_wrapper" "arg one" 'arg$two' 'arg;three' \
+    > "$WORK/t3-cli-run.out" 2>&1; then
+    pass "T3 CLI wrapper executes with a metacharacter TARGET_HOME"
+else
+    fail "T3 CLI wrapper executes with a metacharacter TARGET_HOME (output: $(cat "$WORK/t3-cli-run.out" 2>/dev/null || true))"
+fi
+check_eq "T3 CLI wrapper preserves arguments with spaces and metacharacters" \
+    "$(cat "$t3_cli_log" 2>/dev/null || true)" \
+    $'ARG=arg one\nARG=arg$two\nARG=arg;three'
+
+t3_desktop_log="$WORK/t3-desktop.log"
+if env -u T3CODE_HOME T3_TEST_LOG="$t3_desktop_log" "$t3_desktop_wrapper" \
+    "a b" 'c$d' > "$WORK/t3-desktop-run.out" 2>&1; then
+    pass "T3 desktop wrapper executes with metacharacter TARGET_HOME and appimage"
+else
+    fail "T3 desktop wrapper executes with metacharacter TARGET_HOME and appimage (output: $(cat "$WORK/t3-desktop-run.out" 2>/dev/null || true))"
+fi
+check_eq "T3 desktop wrapper sets its default T3CODE_HOME and preserves arguments" \
+    "$(cat "$t3_desktop_log" 2>/dev/null || true)" \
+    "T3CODE_HOME=$t3_weird_home/.t3-desktop"$'\nARGCOUNT=2\nARG=a b\nARG=c$d'
+t3_desktop_preset_log="$WORK/t3-desktop-preset.log"
+if T3CODE_HOME="/preset home" T3_TEST_LOG="$t3_desktop_preset_log" \
+    "$t3_desktop_wrapper" "x" > "$WORK/t3-desktop-preset.out" 2>&1; then
+    pass "T3 desktop wrapper executes with a preset T3CODE_HOME"
+else
+    fail "T3 desktop wrapper executes with a preset T3CODE_HOME (output: $(cat "$WORK/t3-desktop-preset.out" 2>/dev/null || true))"
+fi
+check_eq "T3 desktop wrapper honors a preset T3CODE_HOME" \
+    "$(head -n 1 "$t3_desktop_preset_log" 2>/dev/null || true)" \
+    "T3CODE_HOME=/preset home"
+
+pi_entrypoint="$t3_weird_home/.local/bin/pi \"quoted\" \\backslash"
+pi_json=$(pi_managed_json_body "$pi_entrypoint")
+if pi_json_path=$(printf '%s\n' "$pi_json" | python3 -c '
+import json
+import sys
+
+data = json.load(sys.stdin)
+assert data["kind"] == "pi-managed-install"
+assert data["entrypoint"]["type"] == "symlink"
+print(data["entrypoint"]["path"], end="")
+' "$pi_entrypoint" 2>/dev/null); then
+    pass "Pi managed-install JSON remains valid with quotes/backslashes in entrypoint"
+    check_eq "Pi managed-install JSON preserves the entrypoint path" \
+        "$pi_json_path" "$pi_entrypoint"
+else
+    fail "Pi managed-install JSON remains valid with quotes/backslashes in entrypoint (got: $pi_json)"
+fi
+
+# -----------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"
 if (( TESTS_FAILED > 0 )); then
     exit 1

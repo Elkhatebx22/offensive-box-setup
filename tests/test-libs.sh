@@ -455,6 +455,8 @@ check_eq "merge_gsettings_list_value deduplicates entries" \
     "$(merge_gsettings_list_value "['a@ext']" "['a@ext']" "[]")" "['a@ext']"
 check_eq "merge_gsettings_list_value handles malformed current values" \
     "$(merge_gsettings_list_value "not-a-list" "['a@ext']" "[]")" "['a@ext']"
+check_eq "merge_gsettings_list_value handles typed GVariant lists" \
+    "$(merge_gsettings_list_value "@as []" "['/repo/path/']" "[]")" "['/repo/path/']"
 
 gnome_home="$WORK/gnome-home"
 mkdir -p "$gnome_home/.local/bin"
@@ -470,6 +472,7 @@ case "\${1:-}" in
         case "\${3:-}" in
             enabled-extensions) cat '$WORK/get-enabled' ;;
             disabled-extensions) cat '$WORK/get-disabled' ;;
+            custom-keybindings) cat '$WORK/get-custom-keybindings' ;;
             *) exit 1 ;;
         esac
         ;;
@@ -519,6 +522,47 @@ check_eq "gnome_enable_extension enables and undeclares disabled entry" \
     "$(cat "$set_log")" \
     "org.gnome.shell enabled-extensions ['user@ext', 'new@ext']"$'\n'"org.gnome.shell disabled-extensions ['off@ext']"
 
+check_eq "gvariant_string quotes strings for gsettings" \
+    "$(gvariant_string "hello world")" "'hello world'"
+check_eq "gnome_binding_normalize canonicalizes modifier order and aliases" \
+    "$(gnome_binding_normalize "<Shift><Super>b")" "shift+super+b"
+check_eq "gnome_binding_normalize lowercases key names" \
+    "$(gnome_binding_normalize "<Super>Return")" "super+return"
+reserved_ok=1
+for chord in "<Super>v" "<Super>m" "<Super>q" "<Super>1" "<Super><Ctrl>1" \
+    "<Super><Shift>0" "<Super>Left" "<Super>Escape" "<Alt>F2" "Print" "<Ctrl><Alt>g"; do
+    gnome_binding_is_reserved "$chord" || reserved_ok=0
+done
+check_eq "gnome_binding_is_reserved flags known taken chords" "$reserved_ok" "1"
+free_ok=1
+for chord in "<Super>Return" "<Super>e" "<Super><Shift>b" "<Super><Shift>c" \
+    "<Super><Shift>o" "<Super>b" "<Super>f" "<Super><Alt>t"; do
+    ! gnome_binding_is_reserved "$chord" || free_ok=0
+done
+check_eq "repo-managed shortcut chords are not reserved" "$free_ok" "1"
+
+printf "['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/']\n" \
+    > "$WORK/get-custom-keybindings"
+: > "$set_log"
+: > "$get_log"
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=0
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_custom_keybindings \
+        terminal "Terminal" "/usr/bin/kitty" "<Super>Return" \
+        files "Files" "/usr/bin/nautilus" "<Super>e"
+) >/dev/null
+custom_base="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings"
+check_eq "gnome_apply_custom_keybindings writes fields and preserves existing entries" \
+    "$(cat "$set_log")" \
+    "${custom_base}/offensive_box_setup_terminal/ name 'Terminal'"$'\n'"${custom_base}/offensive_box_setup_terminal/ command '/usr/bin/kitty'"$'\n'"${custom_base}/offensive_box_setup_terminal/ binding '<Super>Return'"$'\n'"${custom_base}/offensive_box_setup_files/ name 'Files'"$'\n'"${custom_base}/offensive_box_setup_files/ command '/usr/bin/nautilus'"$'\n'"${custom_base}/offensive_box_setup_files/ binding '<Super>e'"$'\n'"org.gnome.settings-daemon.plugins.media-keys custom-keybindings ['/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/custom0/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_terminal/', '/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_files/']"
+
 : > "$set_log"
 : > "$get_log"
 (
@@ -532,11 +576,85 @@ check_eq "gnome_enable_extension enables and undeclares disabled entry" \
     USER_RUN_DBUS=0
     gnome_merge_extension_lists "['add@ext']" "['remove@ext']"
     gnome_apply_settings org.gnome.desktop.interface color-scheme prefer-dark
+    gnome_apply_custom_keybindings \
+        terminal "Terminal" "/usr/bin/kitty" "<Super>Return"
 ) >/dev/null
 if [[ ! -s $set_log && ! -s $get_log ]]; then
     pass "GNOME merge/apply dry-run does not invoke gsettings"
 else
     fail "GNOME merge/apply dry-run does not invoke gsettings"
+fi
+
+rr_conf="$gnome_home/.config/run-or-raise/shortcuts.conf"
+mkdir -p "$(dirname "$rr_conf")"
+printf '%s\n' '# user shortcut' '<Super><Shift>r,firefox,,' > "$rr_conf"
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=0
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_run_or_raise_shortcuts "$rr_conf" \
+        "<Super>b,/usr/bin/burpsuite,burp," \
+        "<Super><Shift>t,/usr/bin/t3code,t3code,"
+) >/dev/null
+expected_rr=$(cat <<'EOF'
+# user shortcut
+<Super><Shift>r,firefox,,
+
+# >>> offensive-box-setup run-or-raise >>>
+<Super>b,/usr/bin/burpsuite,burp,
+<Super><Shift>t,/usr/bin/t3code,t3code,
+# <<< offensive-box-setup run-or-raise <<<
+EOF
+)
+check_eq "gnome_apply_run_or_raise_shortcuts adds managed block and preserves user entries" \
+    "$(cat "$rr_conf")" "$expected_rr"
+printf '%s\n' '<Super><Shift>u,kitty,,' >> "$rr_conf"
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=0
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_run_or_raise_shortcuts "$rr_conf" \
+        "<Super>b,/usr/bin/burpsuite2,burp,"
+) >/dev/null
+expected_rr=$(cat <<'EOF'
+# user shortcut
+<Super><Shift>r,firefox,,
+
+# >>> offensive-box-setup run-or-raise >>>
+<Super>b,/usr/bin/burpsuite2,burp,
+# <<< offensive-box-setup run-or-raise <<<
+<Super><Shift>u,kitty,,
+EOF
+)
+check_eq "gnome_apply_run_or_raise_shortcuts replaces its block in place" \
+    "$(cat "$rr_conf")" "$expected_rr"
+
+rr_dry_conf="$gnome_home/.config/run-or-raise/dry.conf"
+(
+    TARGET_USER=$(id -un)
+    TARGET_GROUP=$(id -gn)
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    TARGET_UID=$(id -u)
+    TARGET_HOME=$gnome_home
+    DRY_RUN=1
+    # shellcheck disable=SC2034  # read by sourced user helpers
+    USER_RUN_DBUS=0
+    gnome_apply_run_or_raise_shortcuts "$rr_dry_conf" "<Super>z,true,,"
+) >/dev/null
+if [[ ! -e $rr_dry_conf ]]; then
+    pass "gnome_apply_run_or_raise_shortcuts dry-run does not write files"
+else
+    fail "gnome_apply_run_or_raise_shortcuts dry-run does not write files"
 fi
 
 # ---------------------------------------------------------------------------
@@ -553,6 +671,79 @@ if bash "$REPO_ROOT/scripts/fedora/00-system-update.sh" --bogus >/dev/null 2>&1;
 else
     pass "00-system-update.sh rejects unknown options"
 fi
+
+# ---------------------------------------------------------------------------
+section "dry-run package availability queries"
+
+dnf_stub_dir="$WORK/dnf-stub"
+mkdir -p "$dnf_stub_dir"
+cat > "$dnf_stub_dir/dnf" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DNF_STUB_LOG:?}"
+if [[ ${DNF_STUB_MODE:-available} == unavailable ]]; then
+    exit 1
+fi
+printf '%s\n' "${@: -1}"
+EOF
+chmod 0755 "$dnf_stub_dir/dnf"
+
+dnf_dry_log="$WORK/dnf-dry.log"
+dnf_dry_out=$(
+    set -e
+    source "$REPO_ROOT/lib/fedora/common.sh"
+    DRY_RUN=1
+    PATH="$dnf_stub_dir:$PATH"
+    DNF_STUB_LOG="$dnf_dry_log"
+    export PATH DNF_STUB_LOG
+    pkg_available java-25-openjdk-devel
+)
+if [[ $dnf_dry_out == *"[dry-run]"* && $dnf_dry_out == *"dnf repoquery"* \
+    && $dnf_dry_out == *"java-25-openjdk-devel"* ]]; then
+    pass "pkg_available dry-run prints its simulated availability decision"
+else
+    fail "pkg_available dry-run prints its simulated availability decision (got: $dnf_dry_out)"
+fi
+if [[ ! -e $dnf_dry_log ]]; then
+    pass "pkg_available dry-run does not invoke dnf repoquery"
+else
+    fail "pkg_available dry-run does not invoke dnf repoquery (calls: $(cat "$dnf_dry_log"))"
+fi
+
+dnf_normal_log="$WORK/dnf-normal.log"
+if (
+    source "$REPO_ROOT/lib/fedora/common.sh"
+    DRY_RUN=0
+    PATH="$dnf_stub_dir:$PATH"
+    DNF_STUB_LOG="$dnf_normal_log"
+    export PATH DNF_STUB_LOG
+    pkg_available java-25-openjdk-devel
+) >/dev/null 2>&1; then
+    pass "pkg_available outside dry-run accepts an available package"
+else
+    fail "pkg_available outside dry-run accepts an available package"
+fi
+if [[ -f $dnf_normal_log ]] \
+    && grep -Fq 'repoquery' "$dnf_normal_log" \
+    && grep -Fq 'java-25-openjdk-devel' "$dnf_normal_log"; then
+    pass "pkg_available outside dry-run still queries dnf repoquery"
+else
+    fail "pkg_available outside dry-run still queries dnf repoquery"
+fi
+
+set +e
+(
+    source "$REPO_ROOT/lib/fedora/common.sh"
+    DRY_RUN=0
+    PATH="$dnf_stub_dir:$PATH"
+    DNF_STUB_LOG="$WORK/dnf-unavailable.log"
+    DNF_STUB_MODE=unavailable
+    export PATH DNF_STUB_LOG DNF_STUB_MODE
+    pkg_available java-25-openjdk-devel
+) >/dev/null 2>&1
+dnf_unavailable_rc=$?
+set -e
+check_eq "pkg_available outside dry-run rejects an unavailable package" \
+    "$dnf_unavailable_rc" "1"
 
 # ---------------------------------------------------------------------------
 section "lifecycle and logging"
@@ -590,6 +781,187 @@ fails "init_logging refuses a symlinked log directory" \
         FEDORA_SETUP_LOG_DIR=$2
         init_logging
     ' _ "$REPO_ROOT" "$WORK/log-link"
+
+# ---------------------------------------------------------------------------
+section "memory stage fstab swap priority"
+
+# shellcheck source=../scripts/fedora/12-memory.sh
+source "$REPO_ROOT/scripts/fedora/12-memory.sh"
+
+mem_swapfile="/var/swap/swapfile"
+mem_entry="${mem_swapfile} none swap defaults,pri=10 0 0"
+
+mem_fstab_ok="$WORK/mem-fstab-ok"
+mem_fstab_ok_expected="$WORK/mem-fstab-ok.expected"
+cat > "$mem_fstab_ok" <<EOF
+UUID=test / btrfs defaults 0 0
+${mem_swapfile} none swap defaults,pri=10 0 0
+EOF
+cp "$mem_fstab_ok" "$mem_fstab_ok_expected"
+if (
+    DRY_RUN=0
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_ok
+    systemctl() { return 0; }
+    ensure_fstab_entry
+) >/dev/null 2>&1; then
+    pass "fstab entry already carrying pri=10 is accepted"
+else
+    fail "fstab entry already carrying pri=10 is accepted"
+fi
+check_eq "fstab entry already carrying pri=10 is left byte-identical" \
+    "$(cat "$mem_fstab_ok")" "$(cat "$mem_fstab_ok_expected")"
+if [[ ! -e "$mem_fstab_ok.bak-12-memory" ]]; then
+    pass "unchanged fstab entry does not create a backup"
+else
+    fail "unchanged fstab entry does not create a backup"
+fi
+
+mem_fstab_repair="$WORK/mem-fstab-repair"
+mem_fstab_repair_orig="$WORK/mem-fstab-repair.orig"
+cat > "$mem_fstab_repair" <<EOF
+UUID=test / btrfs defaults 0 0
+${mem_swapfile} none swap defaults 0 0
+EOF
+cp "$mem_fstab_repair" "$mem_fstab_repair_orig"
+mem_fstab_reload_log="$WORK/mem-fstab-reload.log"
+set +e
+mem_repair_out=$(
+    DRY_RUN=0
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_repair
+    systemctl() { printf '%s\n' "$*" >> "$mem_fstab_reload_log"; }
+    ensure_fstab_entry 2>&1
+)
+mem_repair_rc=$?
+set -e
+check_eq "existing fstab entry missing pri=10 is repaired successfully" "$mem_repair_rc" "0"
+if [[ $mem_repair_out == *"Updated"* && $mem_repair_out == *"pri=10"* ]]; then
+    pass "fstab repair reports the updated priority"
+else
+    fail "fstab repair reports the updated priority (got: $mem_repair_out)"
+fi
+check_eq "repaired fstab entry gains pri=10 without disturbing other lines" \
+    "$(cat "$mem_fstab_repair")" \
+    "UUID=test / btrfs defaults 0 0"$'\n'"${mem_swapfile} none swap defaults,pri=10 0 0"
+if [[ -f "$mem_fstab_repair.bak-12-memory" ]] \
+    && cmp -s "$mem_fstab_repair_orig" "$mem_fstab_repair.bak-12-memory"; then
+    pass "repaired fstab entry keeps a backup of the original"
+else
+    fail "repaired fstab entry keeps a backup of the original"
+fi
+check_eq "repaired fstab entry reloads systemd units" \
+    "$(cat "$mem_fstab_reload_log" 2>/dev/null || true)" "daemon-reload"
+if [[ -z $(find "$WORK" -maxdepth 1 -name '.fstab.12-memory.*' -print -quit) ]]; then
+    pass "repaired fstab entry leaves no temporary files"
+else
+    fail "repaired fstab entry leaves no temporary files"
+fi
+
+mem_fstab_wrong="$WORK/mem-fstab-wrong"
+cat > "$mem_fstab_wrong" <<EOF
+${mem_swapfile} none swap defaults,pri=5 0 0
+EOF
+if (
+    DRY_RUN=0
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_wrong
+    systemctl() { return 0; }
+    ensure_fstab_entry
+) >/dev/null 2>&1; then
+    pass "existing fstab entry with a different priority is enforced"
+else
+    fail "existing fstab entry with a different priority is enforced"
+fi
+check_eq "wrong fstab priority is replaced with pri=10" \
+    "$(cat "$mem_fstab_wrong")" \
+    "${mem_swapfile} none swap defaults,pri=10 0 0"
+
+mem_fstab_dry="$WORK/mem-fstab-dry"
+cat > "$mem_fstab_dry" <<EOF
+${mem_swapfile} none swap defaults 0 0
+EOF
+cp "$mem_fstab_dry" "$mem_fstab_dry.orig"
+mem_dry_out=$(
+    DRY_RUN=1
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_dry
+    ensure_fstab_entry 2>&1
+)
+check_eq "dry-run fstab repair leaves the entry unchanged" \
+    "$(cat "$mem_fstab_dry")" "$(cat "$mem_fstab_dry.orig")"
+if [[ $mem_dry_out == *"[dry-run]"* && $mem_dry_out == *"pri=10"* \
+    && ! -e "$mem_fstab_dry.bak-12-memory" ]]; then
+    pass "dry-run reports the planned pri=10 repair without writing"
+else
+    fail "dry-run reports the planned pri=10 repair without writing (got: $mem_dry_out)"
+fi
+
+mem_fstab_fail="$WORK/mem-fstab-fail"
+cat > "$mem_fstab_fail" <<EOF
+UUID=test / btrfs defaults 0 0
+${mem_swapfile} none swap defaults 0 0
+EOF
+cp "$mem_fstab_fail" "$mem_fstab_fail.orig"
+set +e
+mem_fail_out=$(
+    DRY_RUN=0
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_fail
+    systemctl() { return 0; }
+    mv() { return 1; }
+    ensure_fstab_entry 2>&1
+)
+mem_fail_rc=$?
+set -e
+if [[ $mem_fail_rc -ne 0 && $mem_fail_out == *"fstab"* ]]; then
+    pass "fstab atomic replacement failure fails clearly"
+else
+    fail "fstab atomic replacement failure fails clearly (rc=$mem_fail_rc, out=$mem_fail_out)"
+fi
+check_eq "fstab atomic replacement failure leaves the original unchanged" \
+    "$(cat "$mem_fstab_fail")" "$(cat "$mem_fstab_fail.orig")"
+if [[ ! -e "$mem_fstab_fail.bak-12-memory" \
+    && -z $(find "$WORK" -maxdepth 1 -name '.fstab.12-memory.*' -print -quit) ]]; then
+    pass "fstab atomic replacement failure leaves no backup or temporary residue"
+else
+    fail "fstab atomic replacement failure leaves no backup or temporary residue"
+fi
+
+mem_fstab_bad="$WORK/mem-fstab-bad"
+cat > "$mem_fstab_bad" <<EOF
+${mem_swapfile} none swap
+EOF
+cp "$mem_fstab_bad" "$mem_fstab_bad.orig"
+set +e
+mem_bad_out=$(
+    DRY_RUN=0
+    SWAPFILE=$mem_swapfile
+    SWAP_PRIORITY=10
+    FSTAB_ENTRY=$mem_entry
+    FSTAB_FILE=$mem_fstab_bad
+    systemctl() { return 0; }
+    ensure_fstab_entry 2>&1
+)
+mem_bad_rc=$?
+set -e
+if [[ $mem_bad_rc -ne 0 && $mem_bad_out == *"fstab"* ]]; then
+    pass "malformed fstab swap entry fails clearly"
+else
+    fail "malformed fstab swap entry fails clearly (rc=$mem_bad_rc, out=$mem_bad_out)"
+fi
+check_eq "malformed fstab swap entry is left unchanged" \
+    "$(cat "$mem_fstab_bad")" "$(cat "$mem_fstab_bad.orig")"
 
 # ---------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$TESTS_PASSED" "$TESTS_FAILED"

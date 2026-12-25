@@ -82,7 +82,7 @@ Options (all interactive choices can be pinned from the command line):
   --refresh-only Preflight: dnf makecache --refresh (no package upgrades).
   --no-update    Preflight: skip updates.
   --nvidia       Include the NVIDIA proprietary driver (auto branch;
-                 refused for Kepler/470xx).
+                 refused for Kepler/470xx) in GNOME/Hyprland plans.
   --greetd       Hyprland login manager: greetd + DMS greeter (default).
   --sddm         Hyprland login manager: SDDM Wayland.
   --no-greeter   Hyprland packages only; keep the current display manager.
@@ -98,7 +98,8 @@ Options (all interactive choices can be pinned from the command line):
   --spotify      Install Spotify (system Flatpak from Flathub).
   --spicetify    Install Spotify + Spicetify CLI/Marketplace.
   --pentest      Install the opt-in security / web bug-bounty toolchain.
-  --appearance   Apply the saved GNOME desktop look (GNOME only).
+  --appearance   Apply the saved GNOME desktop look (GNOME/both paths only;
+                 rejected for Hyprland-only plans).
   --vencord      Install Vencord Installer CLI, patch Discord, apply preset.
   --local-apps   Install pinned local/third-party apps.
   --yes, -y      Accept the plan and every stage without prompting. Useful for

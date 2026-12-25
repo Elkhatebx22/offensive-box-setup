@@ -340,6 +340,11 @@ read_pkg_section() {
 pkg_installed() { rpm -q --quiet "$1" 2>/dev/null; }
 
 pkg_available() {
+    if [[ ${DRY_RUN:-0} == 1 ]]; then
+        info "[dry-run] would check $1 with dnf repoquery --available; assuming available"
+        _log_write "DRYRUN dnf repoquery --available $1"
+        return 0
+    fi
     dnf -q repoquery --available --qf '%{name}\n' "$1" 2>/dev/null | grep -qxF "$1"
 }
 

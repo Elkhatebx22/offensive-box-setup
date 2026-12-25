@@ -5,6 +5,7 @@
 #    * lib/fedora/orchestrator.sh presets, toggles, previews, menus, executor
 #    * installer CLI help / non-interactive guard
 #    * dashboard dynamic Fedora menu
+#    * Hyprland DMS autostart (no duplicate MPRIS proxy)
 #    * dotfiles/hypr/scripts/desktop-mode.sh clean/normal/toggle
 #
 #  Run as your normal user (no sudo, no network, no system changes):
@@ -214,6 +215,24 @@ check_eq "preset both selects GNOME and Hyprland stages" \
     "$(orch_eval "orch_apply_preset_both; $selected_list")" \
     "repos apps dev kvm system shell clipboard memory hyprland dotfiles verify_gnome verify_hyprland "
 
+check_eq "preset gnome includes NVIDIA when requested" \
+    "$(orch_eval 'ORCH_OPT_NVIDIA=1; orch_apply_preset_gnome; for id in "${ORCH_TOGGLE_ORDER[@]}"; do (( ${ORCH_SELECTED[$id]:-0} )) && printf "%s " "$id"; done; orch_build_plan; printf "|%s" "${ORCH_PLAN[*]}"')" \
+    "repos apps dev kvm system shell clipboard memory nvidia verify_gnome |update repos apps dev kvm system shell clipboard memory nvidia verify_gnome"
+
+check_eq "preset gnome includes appearance when requested" \
+    "$(orch_eval "ORCH_OPT_APPEARANCE=1; orch_apply_preset_gnome; $selected_list")" \
+    "repos apps dev kvm system shell appearance clipboard memory verify_gnome "
+
+check_eq "preset both includes appearance when requested" \
+    "$(orch_eval "ORCH_OPT_APPEARANCE=1; orch_apply_preset_both; $selected_list")" \
+    "repos apps dev kvm system shell appearance clipboard memory hyprland dotfiles verify_gnome verify_hyprland "
+
+appearance_hypr=$(orch_eval 'ORCH_OPT_APPEARANCE=1; if orch_apply_preset_hyprland; then printf "accepted"; else printf "rejected"; fi' 2>&1 || true)
+check_contains "preset hyprland rejects --appearance with a clear error" "$appearance_hypr" \
+    "--appearance requires a GNOME desktop path"
+check_contains "preset hyprland reports --appearance rejection" "$appearance_hypr" \
+    "rejected"
+
 check_eq "extra flags extend presets without GNOME stages in Hyprland path" \
     "$(orch_eval "ORCH_OPT_FLATPAK=1; ORCH_OPT_OPTIONAL=1; orch_apply_preset_hyprland; $selected_list")" \
     "repos apps flatpak dev optional shell hyprland dotfiles verify_hyprland "
@@ -285,6 +304,32 @@ check_eq "Hyprland preview maps login manager choices" \
 check_eq "dotfiles preview includes force flag and user-run hint" \
     "$(orch_eval 'ORCH_DRY_RUN=1; ORCH_FORCE_DOTFILES=1; orch_stage_command_preview dotfiles')" \
     "scripts/fedora/dotfiles.sh --dry-run --force-dotfiles (as your normal user, no sudo)"
+
+check_eq "shell preview omits --force-dotfiles by default" \
+    "$(orch_eval 'orch_stage_command_preview shell')" \
+    "scripts/fedora/10-zsh.sh"
+
+check_eq "shell preview includes --force-dotfiles when requested" \
+    "$(orch_eval 'ORCH_FORCE_DOTFILES=1; orch_stage_command_preview shell')" \
+    "scripts/fedora/10-zsh.sh --force-dotfiles"
+
+check_eq "shell preview composes --force-dotfiles and --dry-run" \
+    "$(orch_eval 'ORCH_DRY_RUN=1; ORCH_FORCE_DOTFILES=1; orch_stage_command_preview shell')" \
+    "scripts/fedora/10-zsh.sh --force-dotfiles --dry-run"
+
+mkdir -p "$WORK/stub-scripts"
+cat > "$WORK/stub-scripts/10-zsh.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'ARGV:%s\n' "$*"
+EOF
+
+check_eq "shell stage dispatch omits --force-dotfiles by default" \
+    "$(orch_eval "SCRIPTS_DIR='$WORK/stub-scripts'; ORCH_DRY_RUN=0; ORCH_FORCE_DOTFILES=0; orch_run_stage shell")" \
+    "ARGV:"
+
+check_eq "shell stage dispatch forwards --force-dotfiles" \
+    "$(orch_eval "SCRIPTS_DIR='$WORK/stub-scripts'; ORCH_DRY_RUN=0; ORCH_FORCE_DOTFILES=1; orch_run_stage shell")" \
+    "ARGV:--force-dotfiles"
 
 check_eq "dev preview includes optional and lms flags" \
     "$(orch_eval 'ORCH_SELECTED[optional]=1; ORCH_SELECTED[lms]=1; orch_stage_command_preview dev')" \
@@ -379,6 +424,37 @@ check_eq "plan confirm cancel customize keeps plan and supports quit" \
     "$(printf 'c\nq\nq\n' | orch_eval 'ORCH_INTERACTIVE=1; ORCH_AUTO_YES=0; ORCH_DRY_RUN=0; ORCH_DM_CHOICE=greetd; ORCH_UPDATE_MODE=upgrade; orch_apply_preset_hyprland; orch_build_plan; if orch_confirm_plan_actions >/dev/null 2>&1; then printf "accepted"; else printf "quit"; fi')" \
     "quit"
 
+confirm_result() {
+    local input=$1 default=$2
+    printf '%s' "$input" | orch_eval "ORCH_AUTO_YES=0; ORCH_INTERACTIVE=1; if orch_confirm_yes_no 'Proceed?' '$default' >/dev/null 2>&1; then printf 'yes'; else printf 'no'; fi"
+}
+
+check_eq "confirm helper: empty line uses default yes" \
+    "$(confirm_result $'\n' yes)" "yes"
+check_eq "confirm helper: empty line uses default no" \
+    "$(confirm_result $'\n' no)" "no"
+check_eq "confirm helper: EOF uses default yes" \
+    "$(confirm_result '' yes)" "yes"
+check_eq "confirm helper: EOF uses default no" \
+    "$(confirm_result '' no)" "no"
+check_eq "confirm helper: explicit y overrides default no" \
+    "$(confirm_result $'y\n' no)" "yes"
+check_eq "confirm helper: explicit yes overrides default no" \
+    "$(confirm_result $'yes\n' no)" "yes"
+check_eq "confirm helper: explicit n declines default yes" \
+    "$(confirm_result $'n\n' yes)" "no"
+check_eq "confirm helper: explicit NO declines default yes" \
+    "$(confirm_result $'NO\n' yes)" "no"
+check_eq "confirm helper: invalid input declines default yes" \
+    "$(confirm_result $'maybe\n' yes)" "no"
+check_eq "confirm helper: invalid input declines default no" \
+    "$(confirm_result $'maybe\n' no)" "no"
+check_eq "confirm helper: whitespace and case are normalized" \
+    "$(confirm_result $'  YeS  \n' no)" "yes"
+check_eq "confirm helper: auto-yes bypasses prompts" \
+    "$(printf '%s' '' | orch_eval "ORCH_AUTO_YES=1; if orch_confirm_yes_no 'Proceed?' no >/dev/null 2>&1; then printf 'yes'; else printf 'no'; fi")" \
+    "yes"
+
 # ---------------------------------------------------------------------------
 section "orchestrator interactive flow and executor"
 # ---------------------------------------------------------------------------
@@ -412,6 +488,31 @@ exec_out=$(printf 's\ny\nq\n' | orch_eval '
 check_contains "executor runs, skips, and quits per stage" "$exec_out" "STAGE:apps"
 check_contains "executor summary records ran and skipped stages" "$exec_out" "RESULT:apps|repos shell|"
 check_not_contains "executor quit stops before the next stage" "$exec_out" "STAGE:shell"
+
+exec_quit_first=$(printf 'q\n' | orch_eval '
+    ORCH_INTERACTIVE=1; ORCH_AUTO_YES=0; ORCH_DRY_RUN=0
+    ORCH_PLAN=(repos apps shell)
+    ORCH_SELECTED[repos]=1; ORCH_SELECTED[apps]=1; ORCH_SELECTED[shell]=1
+    orch_run_stage() { printf "STAGE:%s\n" "$1"; }
+    orch_execute_plan
+    printf "RESULT:%s|%s\n" "${ORCH_RAN[*]}" "${ORCH_SKIPPED[*]}"
+')
+check_contains "executor quit on first stage marks all remaining stages skipped" \
+    "$exec_quit_first" "RESULT:|repos apps shell"
+check_not_contains "executor quit on first stage runs nothing" "$exec_quit_first" "STAGE:"
+
+exec_quit_middle=$(printf 'y\nq\n' | orch_eval '
+    ORCH_INTERACTIVE=1; ORCH_AUTO_YES=0; ORCH_DRY_RUN=0
+    ORCH_PLAN=(repos apps shell)
+    ORCH_SELECTED[repos]=1; ORCH_SELECTED[apps]=1; ORCH_SELECTED[shell]=1
+    orch_run_stage() { printf "STAGE:%s\n" "$1"; }
+    orch_execute_plan
+    printf "RESULT:%s|%s\n" "${ORCH_RAN[*]}" "${ORCH_SKIPPED[*]}"
+')
+check_contains "executor quit mid-plan marks current and later stages skipped" \
+    "$exec_quit_middle" "RESULT:repos|apps shell"
+check_not_contains "executor quit mid-plan stops before later stage" \
+    "$exec_quit_middle" "STAGE:shell"
 
 fail_out=$(printf 'y\n' | orch_eval '
     ORCH_INTERACTIVE=1; ORCH_AUTO_YES=0; ORCH_DRY_RUN=0
@@ -522,6 +623,14 @@ dash_none=$(dashboard_menu "$DETECT_ROOT/rpmdb-empty" "$DETECT_ROOT/apps-empty" 
     "$DETECT_ROOT/units-empty" "$DETECT_ROOT/link-missing")
 check_contains "dashboard menu none: generic desktop label" "$dash_none" \
     "Fedora desktop setup|No desktop detected"
+
+# ---------------------------------------------------------------------------
+section "Hyprland DMS autostart"
+# ---------------------------------------------------------------------------
+
+check_eq "Hyprland autostart does not launch playerctld (avoids duplicate media cards)" \
+    "$(grep -cE '^[[:space:]]*hl\.exec_cmd\([^)]*playerctld' "$REPO_ROOT/dotfiles/hypr/autostart.lua" || true)" \
+    "0"
 
 # ---------------------------------------------------------------------------
 section "desktop overlay toggle (clean / normal)"

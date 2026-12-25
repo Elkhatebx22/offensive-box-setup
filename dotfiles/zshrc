@@ -97,16 +97,46 @@ PROMPT='%F{green}%n@%m%f:%F{blue}%~%f${vcs_info_msg_0_}%# '
 alias router="${ROUTER_HELPER:-${HOME}/Projects/offensive-box-setup/router/WE_HG8145V5.py}"
 alias rotate-ip="${ROUTER_HELPER:-${HOME}/Projects/offensive-box-setup/router/WE_HG8145V5.py}"
 
+# ---- General aliases ----
+if command -v nvim >/dev/null 2>&1; then
+    alias vim='nvim'
+fi
+alias c='clear'
+alias r='reset'
+alias ..='cd ..'
+alias cls="clear && printf '\e[3J'"
+# Intentionally not `pass`: that would shadow the standard password-store CLI.
+alias genpass='openssl rand -base64 32'
+
+# NVIDIA PRIME render offload wrapper (accepts arguments and redirections).
+prime() {
+    __NV_PRIME_RENDER_OFFLOAD=1 \
+    __VK_LAYER_NV_optimus=NVIDIA_only \
+    __GLX_VENDOR_LIBRARY_NAME=nvidia \
+    "$@"
+}
+
 # ---- Aliases (modern CLI tools) ----
 if command -v eza >/dev/null 2>&1; then
-    alias ls='eza --icons --group-directories-first'
-    alias ll='eza -lh --icons --group-directories-first'
-    alias la='eza -lah --icons --group-directories-first'
-    alias lt='eza --tree --level=2 --icons --group-directories-first'
+    alias l='eza -lh --icons=auto'                                         # long list
+    alias ls='eza --icons=auto --group-directories-first'                  # short list
+    alias ll='eza -lha --icons=auto --sort=name --group-directories-first' # long list all
+    alias la='eza -lah --icons=auto --group-directories-first'             # long list all (repo alias)
+    alias ld='eza -lhD --icons=auto'                                       # long list dirs
+    alias lt='eza --icons=auto --tree'                                     # list folder as tree
 fi
 if command -v bat >/dev/null 2>&1; then
     alias cat='bat -pp'
 fi
+
+# ---- Fedora (dnf) package management aliases ----
+alias i='sudo dnf install'
+alias un='sudo dnf remove'
+alias u='sudo dnf upgrade --refresh'
+alias pl='dnf list --installed'
+alias s='dnf search'
+alias si='dnf info'
+alias cl='sudo dnf autoremove && sudo dnf clean all'
 
 # ---- zsh-autosuggestions ----
 # Gray inline suggestion as you type; accept with Right arrow or End.

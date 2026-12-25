@@ -127,7 +127,7 @@ sudo ./scripts/install-fedora.sh --gnome --update --yes   # non-interactive GNOM
 | `--gnome` / `--hyprland` / `--both` | Pin the desktop path and skip the main menu |
 | `--update` / `--refresh-only` / `--no-update` | Pin the preflight update choice; otherwise asked interactively (non-TTY/--yes defaults to upgrade) |
 | `--yes`, `-y` | Accept the plan and every stage without prompting; useful for non-interactive runs |
-| `--nvidia` | Include the NVIDIA driver (auto branch) before Hyprland; refused for Kepler/470xx |
+| `--nvidia` | Include the NVIDIA driver (auto branch) in GNOME/Hyprland plans; refused for Kepler/470xx |
 | `--greetd` / `--sddm` / `--no-greeter` | Hyprland login manager choice |
 | `--dotfiles` / `--no-dotfiles` / `--force-dotfiles` | Include (default), skip, or overwrite modified Hyprland dotfiles |
 | `--optional` | Include `[dev-optional]`: Java 25, Maven |
@@ -136,7 +136,7 @@ sudo ./scripts/install-fedora.sh --gnome --update --yes   # non-interactive GNOM
 | `--third-party` | Tailscale + VS Code via `06-extra-apps.sh --all` |
 | `--spotify` / `--spicetify` | Spotify Flatpak / Spotify + Spicetify CLI + Marketplace |
 | `--pentest` | Security/web pentest tooling (`08-pentest.sh --all`) |
-| `--appearance` | Apply saved GNOME dock/theme/wallpaper |
+| `--appearance` | Apply saved GNOME dock/theme/wallpaper (GNOME/both paths only; rejected for Hyprland-only plans) |
 | `--vencord` | Vencord Installer CLI, Discord patch, 40-plugin preset |
 | `--local-apps` | Pinned local/third-party apps (`14-local-apps.sh`): Antigravity IDE/App/CLI, GNOME GTK4 Theme Switcher, T3 Code, Codex, Pi |
 | `--help` | Show help |
@@ -164,7 +164,7 @@ sudo ./scripts/install-fedora.sh --gnome --update --yes   # non-interactive GNOM
 
 GNOME preset selections select stages 01–05, 10–12, and `99-verify.sh`; extras map to their option flags (`07-spicetify.sh` is called from Stage 01), and Hyprland stages add the shared repos/shell stages plus `hyprland-dms.sh`, optional dotfiles, and `verify-hyprland.sh`. Every preset is fully customizable before execution; ask per stage unless you pass `--yes` or `--dry-run`.
 
-GNOME Shell, Dash to Dock, GPaste, system/media keys, and shortcut customization: [`docs/gnome-shortcuts.md`](docs/gnome-shortcuts.md).
+GNOME Shell, repo-managed custom and `run-or-raise` focus shortcuts, Dash to Dock, GPaste, related zsh aliases, system/media keys, and shortcut customization: [`docs/gnome-shortcuts.md`](docs/gnome-shortcuts.md).
 
 ## 2. Fedora 45 Hyprland / DMS Desktop (standalone or beside GNOME)
 

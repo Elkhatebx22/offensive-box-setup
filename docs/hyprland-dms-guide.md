@@ -72,7 +72,7 @@ Hyprland) and run it again. The script can read live settings through
 | `vars.lua` | `terminal = "kitty"`, `fileManager = "dfiles"` |
 | `monitors.lua` | Generic preferred/auto monitor fallback (DMS manages real outputs in `dms/outputs.lua`) |
 | `envs.lua` | Cursor size 24, XDG session env, Qt/Wayland/Firefox env; comments for NVIDIA/fcitx5 |
-| `autostart.lua` | Imports session env into D-Bus/systemd user, starts `playerctld`; DMS owns polkit/notifications/clipboard |
+| `autostart.lua` | Imports session env into D-Bus/systemd user; DMS owns polkit/notifications/clipboard and reads MPRIS directly (no `playerctld`/`mpris-proxy`) |
 | `look.lua` | Master layout, animations/curves, blur, opacity rules for kitty/thunar/dfiles, swallow rules |
 | `input.lua` | Keyboard `us,ara` + `lv3:ralt_alt`, mouse/touchpad/cursor basics, 3-finger workspace gesture |
 | `keybindings.lua` | Core DWM-style Hyprland bindings, mouse binds, media keys, screenshots, minimize/scratchpad |
@@ -209,6 +209,11 @@ size 24.
 Brightness keys are commented out because brightness is controlled by the
 monitor’s hardware buttons. Make sure `~/Pictures/Screenshots/` exists before
 using the file-saving screenshot binds.
+
+DMS reads MPRIS players natively. Do not start `playerctld` or `mpris-proxy`:
+either proxy registers as an extra MPRIS player, so DMS shows every playing app
+twice (duplicate media cards). Hardware media keys use `playerctl` directly
+against the real players.
 
 DMS also ships a screenshot tool (`dms screenshot region|full|window|scroll|draw`)
 with editor/annotation and clipboard/file options; see `dms screenshot --help`.
@@ -496,6 +501,7 @@ customization and per-stage run/skip/quit. `--yes` accepts all prompts;
 | Keybind changes not active | `hyprctl reload`; `dms keybinds show hyprland`; ensure overrides are in `dms/binds-user.lua` with `hl.unbind` before rebinding stock keys |
 | DMS IPC fails (`Could not retrieve IPC targets`) | You are not in a running Hyprland/DMS session or DMS stopped. Log into Hyprland; `systemctl --user status dms.service`; `systemctl --user restart dms.service`; `dms restart` |
 | DMS broken after settings change | `dms doctor`; `journalctl --user -u dms.service -b`; reset the problematic tab in Settings; restore repo configs with `./scripts/fedora/dotfiles.sh --force-dotfiles` (backups are `*.orig-f45`) |
+| Duplicate media cards for every player | Stop any MPRIS proxy: `pkill -x playerctld` (and disable `mpris-proxy` if running), remove any `playerctld daemon` line from `~/.config/hypr/autostart.lua`, then reload/re-login. DMS reads MPRIS players directly |
 | Kitty opacity shortcuts do nothing | Expected: kitty is opaque (`itachi.jpg`, `background_opacity 1.0`, dynamic opacity off) and Hyprland forces `opacity = "1.0 1.0"` for kitty. See [`kitty-shortcuts.md`](kitty-shortcuts.md) |
 | Screen locked/black after idle | Move mouse or press a key to wake DPMS; enter password; check `hypridle.conf` timeouts and `journalctl --user -u hypridle.service -b` |
 | Login loop / black screen | Switch to a TTY; `journalctl -b -u greetd` or `-u sddm`; `systemctl status greetd sddm gdm`; `sudo ./scripts/fedora/switch-login.sh gdm` to fall back to GNOME; check `/dev/dri/renderD*` and GPU driver notes (`verify-hyprland.sh`) |

@@ -194,6 +194,102 @@ shell_extension_enabled() {
     [[ $exts == *"'${uuid}'"* ]]
 }
 
+gnome_custom_shortcut_ok() {
+    local id=$1 binding=$2 command=$3 schema got_binding got_command
+    schema=$(gnome_custom_keybinding_schema "$id")
+    got_binding=$(gnome_get_gsettings "$schema" binding)
+    got_command=$(gnome_get_gsettings "$schema" command)
+    [[ $got_binding == "$(gvariant_string "$binding")" \
+        && $got_command == "$(gvariant_string "$command")" ]]
+}
+
+gnome_custom_shortcuts_registered() {
+    local ids=(terminal project_terminal)
+    local list id path
+    list=$(gnome_get_gsettings org.gnome.settings-daemon.plugins.media-keys custom-keybindings)
+    for id in "${ids[@]}"; do
+        path=$(gnome_custom_keybinding_path "$id")
+        [[ $list == *"'${path}'"* ]] || return 1
+    done
+}
+
+gnome_custom_shortcuts_no_conflicts() {
+    local ids=(terminal project_terminal)
+    local id binding schema norm
+    local -A seen=()
+    local list path other_binding other_norm
+    for id in "${ids[@]}"; do
+        schema=$(gnome_custom_keybinding_schema "$id")
+        binding=$(gnome_get_gsettings "$schema" binding)
+        binding=${binding#\'}
+        binding=${binding%\'}
+        [[ -n $binding ]] || return 1
+        gnome_binding_is_reserved "$binding" && return 1
+        norm=$(gnome_binding_normalize "$binding")
+        [[ -z ${seen[$norm]:-} ]] || return 1
+        seen[$norm]=1
+    done
+    list=$(gnome_get_gsettings org.gnome.settings-daemon.plugins.media-keys custom-keybindings)
+    while IFS= read -r path; do
+        [[ -n $path ]] || continue
+        [[ $path == /org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_* ]] && continue
+        other_binding=$(gnome_get_gsettings \
+            "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${path}" binding)
+        other_binding=${other_binding#\'}
+        other_binding=${other_binding%\'}
+        [[ -n $other_binding ]] || continue
+        other_norm=$(gnome_binding_normalize "$other_binding")
+        [[ -z ${seen[$other_norm]:-} ]] || return 1
+    done < <(printf '%s\n' "$list" | grep -oE "'[^']*'" | tr -d "'")
+    return 0
+}
+
+run_or_raise_extension_installed() {
+    local ext_dir="$TARGET_HOME/.local/share/gnome-shell/extensions/run-or-raise@edvard.cz"
+    [[ -f $ext_dir/metadata.json && -f $ext_dir/extension.js \
+        && -f $ext_dir/schemas/gschemas.compiled ]]
+}
+
+run_or_raise_shortcuts_configured() {
+    local conf="$TARGET_HOME/.config/run-or-raise/shortcuts.conf"
+    [[ -f $conf ]] || return 1
+    grep -qxF "<Super>b,$TARGET_HOME/.local/opt/burpsuite/BurpSuite,install4j-burp-StartBurp," "$conf" || return 1
+    grep -qxF "<Super><Shift>t,$TARGET_HOME/.local/bin/t3code-desktop,com.t3tools.T3Code," "$conf" || return 1
+    grep -qxF "<Super><Shift>a,$TARGET_HOME/.local/opt/antigravity/antigravity-app,antigravity-app," "$conf" || return 1
+    grep -qxF "<Super><Shift>i,/opt/antigravity-ide/antigravity-ide,Antigravity," "$conf"
+}
+
+run_or_raise_shortcuts_no_conflicts() {
+    local conf="$TARGET_HOME/.config/run-or-raise/shortcuts.conf"
+    [[ -f $conf ]] || return 1
+    local -A seen=()
+    local line chord norm
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^[[:space:]]*$ || $line =~ ^[[:space:]]*# ]] && continue
+        chord=${line%%,*}
+        chord=${chord%% *}
+        chord=${chord%%:*}
+        [[ -n $chord ]] || return 1
+        gnome_binding_is_reserved "$chord" && return 1
+        norm=$(gnome_binding_normalize "$chord")
+        [[ -z ${seen[$norm]:-} ]] || return 1
+        seen[$norm]=1
+    done < "$conf"
+    local list path binding other_norm
+    list=$(gnome_get_gsettings org.gnome.settings-daemon.plugins.media-keys custom-keybindings)
+    while IFS= read -r path; do
+        [[ -n $path ]] || continue
+        binding=$(gnome_get_gsettings \
+            "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:${path}" binding)
+        binding=${binding#\'}
+        binding=${binding%\'}
+        [[ -n $binding ]] || continue
+        other_norm=$(gnome_binding_normalize "$binding")
+        [[ -z ${seen[$other_norm]:-} ]] || return 1
+    done < <(printf '%s\n' "$list" | grep -oE "'[^']*'" | tr -d "'")
+    return 0
+}
+
 gpaste_daemon_active() {
     [[ -S /run/user/$TARGET_UID/bus ]] || return 1
     if run_as_user_capture systemctl --user is-active --quiet org.gnome.GPaste.service; then
@@ -443,6 +539,24 @@ main() {
     soft_check "Papirus-Dark icons"         rpm -q papirus-icon-theme-dark
     soft_check "Bibata cursor theme"        test -f "$target_home/.local/share/icons/Bibata-Modern-Classic/index.theme"
     soft_check "Custom wallpaper"           test -f "$target_home/.config/background"
+    soft_check "GNOME custom shortcuts registered" \
+        gnome_custom_shortcuts_registered
+    soft_check "GNOME custom shortcuts avoid reserved/conflicting chords" \
+        gnome_custom_shortcuts_no_conflicts
+    soft_check "GNOME shortcut: Terminal (Super+Return)" \
+        gnome_custom_shortcut_ok terminal "<Super>Return" \
+            "$target_home/.local/kitty.app/bin/kitty"
+    soft_check "GNOME shortcut: Project Terminal (Super+Alt+T)" \
+        gnome_custom_shortcut_ok project_terminal "<Super><Alt>t" \
+            "$target_home/.local/kitty.app/bin/kitty --directory $target_home/Projects/offensive-box-setup"
+    soft_check "run-or-raise extension installed" \
+        run_or_raise_extension_installed
+    soft_check "run-or-raise extension enabled" \
+        shell_extension_enabled "run-or-raise@edvard.cz"
+    soft_check "run-or-raise focus shortcuts configured" \
+        run_or_raise_shortcuts_configured
+    soft_check "run-or-raise shortcuts avoid reserved/conflicting chords" \
+        run_or_raise_shortcuts_no_conflicts
 
     step "Services / power"
     local svc

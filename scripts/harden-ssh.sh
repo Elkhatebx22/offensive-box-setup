@@ -336,12 +336,87 @@ report_tailscale_health() {
   done < <(ts_health_warnings)
 }
 
+validate_ssh_paths() {
+  local home_real ssh_dir ssh_real auth_real
+  if [[ -z "$USER_HOME" || -z "$AUTH_KEYS" ]]; then
+    warn "refusing SSH key path validation: target home/key paths are not initialized"
+    return 1
+  fi
+  if [[ -L "$USER_HOME" ]]; then
+    warn "refusing symlinked home directory: ${USER_HOME} (use a real directory, not a symlink)"
+    return 1
+  fi
+  if [[ ! -d "$USER_HOME" ]]; then
+    warn "refusing SSH key operations: home directory is not a directory: ${USER_HOME}"
+    return 1
+  fi
+  home_real="$(realpath -e -- "$USER_HOME" 2>/dev/null)" || {
+    warn "refusing SSH key operations: cannot resolve home directory: ${USER_HOME}"
+    return 1
+  }
+  ssh_dir="${USER_HOME%/}/.ssh"
+  if [[ -L "$ssh_dir" ]]; then
+    warn "refusing symlinked .ssh directory: ${ssh_dir}"
+    return 1
+  fi
+  if [[ ! -e "$ssh_dir" ]]; then
+    warn "refusing SSH key operations: missing .ssh directory: ${ssh_dir}"
+    return 1
+  fi
+  if [[ ! -d "$ssh_dir" ]]; then
+    warn "refusing SSH key operations: .ssh path is not a directory: ${ssh_dir}"
+    return 1
+  fi
+  ssh_real="$(realpath -e -- "$ssh_dir" 2>/dev/null)" || {
+    warn "refusing SSH key operations: cannot resolve .ssh directory: ${ssh_dir}"
+    return 1
+  }
+  if [[ "$ssh_real" != "${home_real%/}/.ssh" ]]; then
+    warn "refusing .ssh path that escapes home directory: ${ssh_dir} -> ${ssh_real}"
+    return 1
+  fi
+  if [[ -L "$AUTH_KEYS" ]]; then
+    warn "refusing symlinked authorized_keys: ${AUTH_KEYS}"
+    return 1
+  fi
+  if [[ ! -e "$AUTH_KEYS" ]]; then
+    warn "refusing SSH key operations: authorized_keys is missing: ${AUTH_KEYS}"
+    return 1
+  fi
+  if [[ ! -f "$AUTH_KEYS" ]]; then
+    warn "refusing non-regular authorized_keys (not a regular file): ${AUTH_KEYS}"
+    return 1
+  fi
+  auth_real="$(realpath -e -- "$AUTH_KEYS" 2>/dev/null)" || {
+    warn "refusing SSH key operations: cannot resolve authorized_keys: ${AUTH_KEYS}"
+    return 1
+  }
+  if [[ "$auth_real" != "${ssh_real}/authorized_keys" ]]; then
+    warn "refusing authorized_keys path that escapes ${ssh_real}: ${AUTH_KEYS} -> ${auth_real}"
+    return 1
+  fi
+  case "$auth_real" in
+    "${home_real%/}/"*) ;;
+    *)
+      warn "refusing authorized_keys path outside home directory: ${AUTH_KEYS} -> ${auth_real}"
+      return 1
+      ;;
+  esac
+  return 0
+}
+
 valid_authorized_key() {
+  validate_ssh_paths || return 1
   [[ -s "$AUTH_KEYS" ]] && grep -Eq '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-(ssh-ed25519|ecdsa-sha2-))[[:space:]]' "$AUTH_KEYS"
 }
 
 require_authorized_key() {
-  if ! valid_authorized_key; then
+  if ! validate_ssh_paths; then
+    warn "Refusing to read or modify SSH key paths; fix the error above and rerun."
+    return 1
+  fi
+  if ! [[ -s "$AUTH_KEYS" ]] \
+      || ! grep -Eq '(^|[[:space:]])(ssh-(ed25519|rsa)|ecdsa-sha2-|sk-(ssh-ed25519|ecdsa-sha2-))[[:space:]]' "$AUTH_KEYS"; then
     warn "no valid public key in ${AUTH_KEYS}."
     warn "On the phone (Termux): ssh-keygen -t ed25519 -a 100 && ssh-copy-id -i ~/.ssh/id_ed25519.pub ${USER_NAME}@${TAILNET_HOST}"
     warn "Or generate/import a key in Termius/Blink and paste its .pub line into ${AUTH_KEYS} (mode 600), then rerun."
@@ -382,6 +457,133 @@ step_base_services() {
   return 0
 }
 
+port_spec_targets_ssh() {
+  local spec="$1" ports proto start end
+  [[ "$spec" == */* ]] || return 1
+  ports="${spec%/*}"
+  proto="${spec##*/}"
+  [[ "$proto" == "tcp" ]] || return 1
+  if [[ "$ports" == *-* ]]; then
+    start="${ports%-*}"
+    end="${ports#*-}"
+    [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] || return 1
+    (( 10#$start <= 22 && 22 <= 10#$end ))
+  else
+    [[ "$ports" =~ ^[0-9]+$ ]] && (( 10#$ports == 22 ))
+  fi
+}
+
+rich_rule_allows_ssh() {
+  local rule="$1" port proto
+  [[ "$rule" =~ (^|[[:space:]])accept([[:space:]]|$) ]] || return 1
+  if [[ "$rule" =~ service[[:space:]]+name=\"ssh\"([[:space:]]|$) \
+      || "$rule" =~ service=\"ssh\"([[:space:]]|$) ]]; then
+    return 0
+  fi
+  if [[ "$rule" =~ [[:space:]]port[[:space:]]+port=([^[:space:]]+) ]]; then
+    port="${BASH_REMATCH[1]//\"/}"
+  else
+    return 1
+  fi
+  if [[ "$rule" =~ [[:space:]]protocol=([^[:space:]]+) ]]; then
+    proto="${BASH_REMATCH[1]//\"/}"
+  else
+    return 1
+  fi
+  [[ "$proto" == "tcp" ]] || return 1
+  port_spec_targets_ssh "${port}/tcp"
+}
+
+zone_ssh_issues() {
+  # zone_ssh_issues <permanent:0|1> <zone>
+  # Prints tab-separated "<kind>\t<value>" entries for SSH exposure.
+  local permanent="$1" zone="$2"
+  local -a fw=(firewall-cmd)
+  if [[ "$permanent" == 1 ]]; then
+    fw+=(--permanent)
+  fi
+  fw+=(--zone="$zone")
+  local services ports rich line spec
+  local -a words=()
+  if ! services="$("${fw[@]}" --list-services 2>/dev/null)"; then
+    warn "failed to query services for firewall zone ${zone}"
+    return 1
+  fi
+  if [[ -n "$services" ]]; then
+    read -r -a words <<< "$services"
+    for spec in "${words[@]}"; do
+      if [[ "$spec" == "ssh" ]]; then
+        printf 'service\tssh\n'
+      fi
+    done
+  fi
+  if ! ports="$("${fw[@]}" --list-ports 2>/dev/null)"; then
+    warn "failed to query ports for firewall zone ${zone}"
+    return 1
+  fi
+  if [[ -n "$ports" ]]; then
+    read -r -a words <<< "$ports"
+    for spec in "${words[@]}"; do
+      if port_spec_targets_ssh "$spec"; then
+        printf 'port\t%s\n' "$spec"
+      fi
+    done
+  fi
+  if ! rich="$("${fw[@]}" --list-rich-rules 2>/dev/null)"; then
+    warn "failed to query rich rules for firewall zone ${zone}"
+    return 1
+  fi
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    if rich_rule_allows_ssh "$line"; then
+      printf 'rich\t%s\n' "$line"
+    fi
+  done <<< "$rich"
+  return 0
+}
+
+remove_zone_ssh_exposures() {
+  local zone="$1" issues kind value
+  if ! issues="$(zone_ssh_issues 1 "$zone")"; then
+    return 1
+  fi
+  while IFS=$'\t' read -r kind value; do
+    [[ -n "$kind" ]] || continue
+    case "$kind" in
+      service)
+        firewall-cmd --permanent --zone="$zone" --remove-service="$value" \
+          || { warn "failed to remove service ${value} from zone ${zone}"; return 1; }
+        ;;
+      port)
+        firewall-cmd --permanent --zone="$zone" --remove-port="$value" \
+          || { warn "failed to remove port ${value} from zone ${zone}"; return 1; }
+        ;;
+      rich)
+        firewall-cmd --permanent --zone="$zone" --remove-rich-rule="$value" \
+          || { warn "failed to remove rich rule from zone ${zone}: ${value}"; return 1; }
+        ;;
+    esac
+  done <<< "$issues"
+  return 0
+}
+
+verify_zone_ssh_clean() {
+  local permanent="$1" zone="$2" label="$3" issues line
+  if ! issues="$(zone_ssh_issues "$permanent" "$zone")"; then
+    warn "failed to verify firewall zone ${zone} for SSH exposure"
+    return 1
+  fi
+  if [[ -n "$issues" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      line="${line//$'\t'/ }"
+      warn "ssh is still exposed in zone ${zone} after ${label}: ${line}"
+    done <<< "$issues"
+    return 1
+  fi
+  return 0
+}
+
 step_firewall() {
   command -v firewall-cmd >/dev/null 2>&1 || { warn "firewall-cmd not found"; return 1; }
   local _
@@ -404,26 +606,27 @@ step_firewall() {
   if ! firewall-cmd --permanent --zone=tailscale --query-interface=tailscale0 >/dev/null 2>&1; then
     firewall-cmd --permanent --zone=tailscale --add-interface=tailscale0 || return 1
   fi
-  local zone
-  while IFS= read -r zone; do
+
+  local zones zone
+  if ! zones="$(firewall-cmd --get-zones)"; then
+    warn "failed to list firewall zones"
+    return 1
+  fi
+  for zone in $zones; do
     [[ -n "$zone" && "$zone" != "tailscale" ]] || continue
-    if firewall-cmd --permanent --zone="$zone" --query-service=ssh >/dev/null 2>&1; then
-      firewall-cmd --permanent --zone="$zone" --remove-service=ssh || return 1
-    fi
-  done < <(firewall-cmd --get-zones | tr ' ' '\n')
+    remove_zone_ssh_exposures "$zone" || return 1
+  done
   firewall-cmd --reload || return 1
 
   if ! firewall-cmd --zone=tailscale --query-service=ssh >/dev/null 2>&1; then
     warn "tailscale zone is not allowing ssh after reload"
     return 1
   fi
-  while IFS= read -r zone; do
+  for zone in $zones; do
     [[ -n "$zone" && "$zone" != "tailscale" ]] || continue
-    if firewall-cmd --zone="$zone" --query-service=ssh >/dev/null 2>&1; then
-      warn "ssh is still allowed in zone ${zone}"
-      return 1
-    fi
-  done < <(firewall-cmd --get-zones | tr ' ' '\n')
+    verify_zone_ssh_clean 0 "$zone" "reload" || return 1
+    verify_zone_ssh_clean 1 "$zone" "permanent config check" || return 1
+  done
   info "Firewall OK: ssh allowed on tailscale0 only; not allowed on ${LAN_ZONE} (${LAN_IF})."
   return 0
 }
@@ -521,15 +724,18 @@ EOF
 # ---------------------------------------------------------------------------
 
 mode_openssh() {
-  require_root
   if $DRY_RUN; then
+    require_root
     info "[dry-run] Would enforce key-only OpenSSH in ${SSHD_DROPIN} and restart sshd (requires ${AUTH_KEYS})."
     return 0
   fi
   [[ -x "$SSHD_BIN" ]] || { warn "sshd not found at ${SSHD_BIN}"; return 1; }
   require_authorized_key || return 1
+  require_root
+  validate_ssh_paths || return 1
 
-  install -d -m 700 -o "$USER_NAME" -g "$USER_GROUP" "${USER_HOME}/.ssh" || return 1
+  install -d -m 700 -o "$USER_NAME" -g "$USER_GROUP" "${USER_HOME%/}/.ssh" || return 1
+  validate_ssh_paths || return 1
   chown "${USER_NAME}:${USER_GROUP}" "$AUTH_KEYS" || return 1
   chmod 600 "$AUTH_KEYS" || return 1
   info "Valid authorized key(s) present for ${USER_NAME}."
@@ -542,9 +748,11 @@ mode_openssh() {
   fi
   backup_path "$SSHD_DROPIN" || { warn "failed to back up ${SSHD_DROPIN}"; return 1; }
 
-  install -d -m 755 /etc/ssh/sshd_config.d || return 1
+  local dropin_dir
+  dropin_dir="$(dirname -- "$SSHD_DROPIN")"
+  install -d -m 755 "$dropin_dir" || return 1
   local tmp
-  tmp="$(mktemp /etc/ssh/sshd_config.d/.99-hardening.XXXXXX)" || return 1
+  tmp="$(mktemp "${dropin_dir}/.99-hardening.XXXXXX")" || return 1
   if ! cat > "$tmp" <<EOF
 # Managed by offensive-box-setup/scripts/harden-ssh.sh
 PermitRootLogin no
@@ -645,11 +853,78 @@ EOF
   return 0
 }
 
+sshd_unit_files_present() {
+  local lines
+  lines="$(systemctl list-unit-files --no-legend --type=service --type=socket \
+    sshd.service sshd.socket 2>/dev/null || true)"
+  [[ -n "$lines" ]] || return 0
+  printf '%s\n' "$lines" \
+    | awk '$1 == "sshd.service" || $1 == "sshd.socket" {print $1}' \
+    | sort -u
+}
+
+active_sshd_instances() {
+  local lines
+  lines="$(systemctl list-units --type=service --state=active --plain --no-legend \
+    'sshd@*.service' 2>/dev/null || true)"
+  [[ -n "$lines" ]] || return 0
+  printf '%s\n' "$lines" \
+    | awk '$1 ~ /^sshd@[^[:space:]]+\.service$/ {print $1}' \
+    | sort -u
+}
+
+ssh_tcp_22_listeners() {
+  local out
+  if ! out="$(ss -ltn 2>/dev/null)"; then
+    return 2
+  fi
+  printf '%s\n' "$out" | awk 'NR > 1 && $4 ~ /:22$/ {print}'
+}
+
+verify_openssh_disabled() {
+  local failures=0 present unit instances listeners line
+  present="$(sshd_unit_files_present)"
+  for unit in sshd.service sshd.socket; do
+    if grep -qxF "$unit" <<< "$present"; then
+      if systemctl is-active --quiet "$unit"; then
+        warn "${unit} is still active"
+        failures=$((failures + 1))
+      fi
+      if systemctl is-enabled --quiet "$unit"; then
+        warn "${unit} is still enabled"
+        failures=$((failures + 1))
+      fi
+    fi
+  done
+  instances="$(active_sshd_instances)"
+  if [[ -n "$instances" ]]; then
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] || continue
+      warn "${unit} is still active"
+      failures=$((failures + 1))
+    done <<< "$instances"
+  fi
+  if ! listeners="$(ssh_tcp_22_listeners)"; then
+    warn "failed to check for TCP port 22 listeners with ss"
+    failures=$((failures + 1))
+  elif [[ -n "$listeners" ]]; then
+    warn "TCP port 22 is still listening:"
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      warn "  ${line}"
+    done <<< "$listeners"
+    failures=$((failures + 1))
+  fi
+  (( failures == 0 ))
+}
+
 mode_disable_openssh() {
   require_root
   if $DRY_RUN; then
     if ts_ssh_enabled; then
-      info "[dry-run] Would disable/stop sshd (Tailscale SSH RunSSH=true)."
+      info "[dry-run] Would disable/stop sshd.service and sshd.socket (where present)."
+      info "[dry-run] Would stop active sshd@*.service instances."
+      info "[dry-run] Would verify sshd.service/sshd.socket inactive+disabled, no active sshd@*.service instances, and no TCP port 22 listener (ss -ltn)."
     else
       info "[dry-run] Would refuse: Tailscale SSH is not enabled (RunSSH=false)."
     fi
@@ -657,9 +932,37 @@ mode_disable_openssh() {
   fi
   ts_ssh_enabled || { warn "Tailscale SSH is not enabled (RunSSH=false); refusing to disable OpenSSH"; return 1; }
   info "Disabling/stopping OpenSSH sshd (Tailscale SSH stays enabled)..."
-  systemctl disable --now sshd || { warn "failed to disable sshd"; return 1; }
-  info "OpenSSH sshd disabled. Verify phone access: ssh ${USER_NAME}@${TAILNET_HOST}"
-  info "Fallback if needed: sudo systemctl enable --now sshd"
+  local present unit instances failures=0
+  present="$(sshd_unit_files_present)"
+  for unit in sshd.service sshd.socket; do
+    if grep -qxF "$unit" <<< "$present"; then
+      if ! systemctl disable --now "$unit"; then
+        warn "failed to stop/disable ${unit}"
+        failures=$((failures + 1))
+      fi
+    fi
+  done
+  instances="$(active_sshd_instances)"
+  if [[ -n "$instances" ]]; then
+    while IFS= read -r unit; do
+      [[ -n "$unit" ]] || continue
+      if ! systemctl stop "$unit"; then
+        warn "failed to stop ${unit}"
+        failures=$((failures + 1))
+      fi
+    done <<< "$instances"
+  fi
+  if ! verify_openssh_disabled; then
+    warn "OpenSSH is still exposed; fix the issues above and rerun."
+    return 1
+  fi
+  if (( failures > 0 )); then
+    warn "OpenSSH disable attempt had ${failures} failed command(s)."
+    return 1
+  fi
+  info "OpenSSH disabled/stopped (no sshd.service/sshd.socket, active sshd@*.service instances, or TCP port 22 listener remaining)."
+  info "Verify phone access: ssh ${USER_NAME}@${TAILNET_HOST}"
+  info "Fallback if needed: sudo systemctl enable --now sshd.socket"
   return 0
 }
 
@@ -692,6 +995,10 @@ print_summary() {
 }
 
 mode_full() {
+  if ! $DRY_RUN && [[ "$SSH_MODE" == "openssh" ]]; then
+    command -v sshd >/dev/null 2>&1 || [[ -x "$SSHD_BIN" ]] || die "openssh-server is not installed"
+    require_authorized_key || die "OpenSSH mode needs a phone public key first; nothing changed"
+  fi
   require_root
 
   # Preflight before changing anything
@@ -728,11 +1035,6 @@ mode_full() {
       printf '%s\n' "  - do not reboot automatically (run sudo reboot afterwards if needed)"
     fi
     return 0
-  fi
-
-  if [[ "$SSH_MODE" == "openssh" ]]; then
-    command -v sshd >/dev/null 2>&1 || [[ -x "$SSHD_BIN" ]] || die "openssh-server is not installed"
-    require_authorized_key || die "OpenSSH mode needs a phone public key first; nothing changed"
   fi
 
   local errors=0
@@ -855,87 +1157,89 @@ mode_status() {
 # CLI
 # ---------------------------------------------------------------------------
 
-while (($# > 0)); do
-  case "$1" in
-    full|openssh|tailscale-ssh|disable-openssh|status)
-      [[ -z "$COMMAND" ]] || die "multiple commands given"
-      COMMAND="$1"
-      shift
-      ;;
-    --mode)
-      [[ $# -ge 2 ]] || die "--mode requires a value: tailscale-ssh or openssh"
-      SSH_MODE="$2"
-      SAW_OPTION=true
-      shift 2
-      ;;
-    --mode=*)
-      SSH_MODE="${1#*=}"
-      SAW_OPTION=true
-      shift
-      ;;
-    --user)
-      [[ $# -ge 2 ]] || die "--user requires a value"
-      USER_NAME="$2"
-      SAW_OPTION=true
-      shift 2
-      ;;
-    --user=*)
-      USER_NAME="${1#*=}"
-      SAW_OPTION=true
-      shift
-      ;;
-    --close-lan-ports)
-      CLOSE_LAN_PORTS=true
-      SAW_OPTION=true
-      shift
-      ;;
-    --skip-patch)
-      SKIP_PATCH=true
-      SAW_OPTION=true
-      shift
-      ;;
-    --reboot)
-      DO_REBOOT=true
-      SAW_OPTION=true
-      shift
-      ;;
-    --dry-run)
-      DRY_RUN=true
-      SAW_OPTION=true
-      shift
-      ;;
-    -h|--help|help)
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  while (($# > 0)); do
+    case "$1" in
+      full|openssh|tailscale-ssh|disable-openssh|status)
+        [[ -z "$COMMAND" ]] || die "multiple commands given"
+        COMMAND="$1"
+        shift
+        ;;
+      --mode)
+        [[ $# -ge 2 ]] || die "--mode requires a value: tailscale-ssh or openssh"
+        SSH_MODE="$2"
+        SAW_OPTION=true
+        shift 2
+        ;;
+      --mode=*)
+        SSH_MODE="${1#*=}"
+        SAW_OPTION=true
+        shift
+        ;;
+      --user)
+        [[ $# -ge 2 ]] || die "--user requires a value"
+        USER_NAME="$2"
+        SAW_OPTION=true
+        shift 2
+        ;;
+      --user=*)
+        USER_NAME="${1#*=}"
+        SAW_OPTION=true
+        shift
+        ;;
+      --close-lan-ports)
+        CLOSE_LAN_PORTS=true
+        SAW_OPTION=true
+        shift
+        ;;
+      --skip-patch)
+        SKIP_PATCH=true
+        SAW_OPTION=true
+        shift
+        ;;
+      --reboot)
+        DO_REBOOT=true
+        SAW_OPTION=true
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=true
+        SAW_OPTION=true
+        shift
+        ;;
+      -h|--help|help)
+        usage
+        exit 0
+        ;;
+      *)
+        usage >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  case "$SSH_MODE" in
+    tailscale-ssh|openssh) ;;
+    *) die "invalid --mode '${SSH_MODE}' (use tailscale-ssh or openssh)" ;;
+  esac
+
+  if [[ -z "$COMMAND" ]]; then
+    if $SAW_OPTION; then
+      COMMAND="full"
+    else
       usage
       exit 0
-      ;;
-    *)
-      usage >&2
-      exit 2
-      ;;
-  esac
-done
-
-case "$SSH_MODE" in
-  tailscale-ssh|openssh) ;;
-  *) die "invalid --mode '${SSH_MODE}' (use tailscale-ssh or openssh)" ;;
-esac
-
-if [[ -z "$COMMAND" ]]; then
-  if $SAW_OPTION; then
-    COMMAND="full"
-  else
-    usage
-    exit 0
+    fi
   fi
+
+  resolve_target
+
+  case "$COMMAND" in
+    full) mode_full ;;
+    openssh) mode_openssh ;;
+    tailscale-ssh) mode_tailscale_ssh ;;
+    disable-openssh) mode_disable_openssh ;;
+    status) mode_status ;;
+    *) usage >&2; exit 2 ;;
+  esac
 fi
-
-resolve_target
-
-case "$COMMAND" in
-  full) mode_full ;;
-  openssh) mode_openssh ;;
-  tailscale-ssh) mode_tailscale_ssh ;;
-  disable-openssh) mode_disable_openssh ;;
-  status) mode_status ;;
-  *) usage >&2; exit 2 ;;
-esac

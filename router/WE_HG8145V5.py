@@ -112,6 +112,72 @@ logger = logging.getLogger("router")
 # ANSI colors (enabled only on interactive terminals)
 USE_COLOR = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
 
+ANSI_OSC_RE = re.compile(r"(?:\x1b\]|\x9d).*?(?:\x07|\x1b\\|\x9c|$)", re.DOTALL)
+ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+ANSI_ESC_SEQUENCE_RE = re.compile(r"\x1b[ -/]*[0-~]")
+WHITESPACE_RE = re.compile(r"\s+")
+
+
+def sanitize_display_text(raw: object) -> str:
+    """Return router-derived text safe for terminals, prompts, and logs.
+
+    Strips ANSI CSI/OSC escape sequences and C0/C1 control characters, then
+    normalizes runs of whitespace to a single space. This is display-only:
+    sanitize_rule_name() keeps its separate behavior for names written to the
+    router.
+    """
+    if raw is None:
+        return ""
+    text = str(raw)
+    if not text:
+        return ""
+    text = ANSI_OSC_RE.sub("", text)
+    text = ANSI_CSI_RE.sub("", text)
+    text = ANSI_ESC_SEQUENCE_RE.sub("", text)
+    text = text.replace("\x1b", "")
+    cleaned: list[str] = []
+    for char in text:
+        code = ord(char)
+        if char in ("\t", "\n", "\r", "\v", "\f") or code == 0x85:
+            cleaned.append(" ")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
+            continue
+        else:
+            cleaned.append(char)
+    return WHITESPACE_RE.sub(" ", "".join(cleaned)).strip()
+
+
+class DisplaySanitizingFilter(logging.Filter):
+    """Sanitize every routed log record before handlers format or write it."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        original = record.getMessage()
+        sanitized = sanitize_display_text(original)
+        if sanitized != original or record.args:
+            record.msg = sanitized
+            record.args = ()
+        return True
+
+
+def sanitize_display_payload(value: object) -> object:
+    """Return a display-safe deep copy of a router report for JSON output."""
+    if isinstance(value, str):
+        return sanitize_display_text(value)
+    if isinstance(value, dict):
+        return {
+            (sanitize_display_text(key) if isinstance(key, str) else key):
+            sanitize_display_payload(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [sanitize_display_payload(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_display_payload(item) for item in value)
+    return value
+
+
+logger.addFilter(DisplaySanitizingFilter())
+
 
 def color(text: str, code: str) -> str:
     return f"\033[{code}m{text}\033[0m" if USE_COLOR else text
@@ -124,9 +190,11 @@ def child_env() -> dict[str, str]:
 
 def notify(title: str, message: str) -> None:
     if shutil.which("notify-send"):
+        safe_title = sanitize_display_text(title)
+        safe_message = sanitize_display_text(message)
         try:
             subprocess.Popen(
-                ["notify-send", title, message],
+                ["notify-send", safe_title, safe_message],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=child_env(),
@@ -280,9 +348,11 @@ def format_boot_time(uptime_s: int, now: float | None = None) -> str:
 
 
 JS_CALL_RE = re.compile(
-    r'new\s+([A-Za-z_]\w*)\s*\(\s*((?:"(?:[^"\\]|\\.)*"\s*,?\s*)*)\)'
+    r"""new\s+([A-Za-z_]\w*)\s*\(\s*((?:(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*,?\s*)*)\)"""
 )
-JS_STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+JS_STRING_RE = re.compile(
+    r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')"""
+)
 JS_FUNCTION_RE = re.compile(r"function\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
 JS_ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\(.)", re.S)
 SECRET_FIELD_RE = re.compile(
@@ -313,6 +383,11 @@ def js_unescape(raw: str) -> str:
         return text.encode("latin-1").decode("utf-8")
     except (UnicodeEncodeError, UnicodeDecodeError):
         return text
+
+
+def js_string_values(raw: str) -> list[str]:
+    """Decode single- or double-quoted JS string arguments in order."""
+    return [js_unescape(token[1:-1]) for token in JS_STRING_RE.findall(raw)]
 
 
 def is_secret_field(name: str) -> bool:
@@ -349,7 +424,7 @@ def parse_js_objects(
         fields = signatures.get(name)
         if not fields:
             continue
-        values = [js_unescape(value).strip() for value in JS_STRING_RE.findall(arg_string)]
+        values = [value.strip() for value in js_string_values(arg_string)]
         if not values:
             continue
         row = mask_secret_fields(dict(zip(fields, values)))
@@ -847,22 +922,176 @@ def mac_rule_key(mac: object, ssid: object) -> tuple[str, str]:
     return norm_mac, norm_ssid
 
 
-def local_host_macs() -> set[str]:
-    """Return normalized MAC addresses of this computer's network interfaces."""
-    macs: set[str] = set()
+def local_host_interfaces(
+    report: dict[str, object] | None = None,
+) -> list[dict[str, object]]:
+    """Return local network interfaces with MAC and router Wi-Fi association.
+
+    Each record contains at least ``interface``, ``mac``, and ``ssid`` (when the
+    router report associates that MAC with a Wi-Fi SSID). Records also track
+    whether the interface is wireless and active so whitelist guards can bind
+    safety rules to the active Wi-Fi association instead of a bare MAC set.
+    """
+    report_wifi: dict[str, dict[str, object]] = {}
+    if isinstance(report, dict):
+        devices = report.get("devices")
+        if isinstance(devices, list):
+            for device in devices:
+                if not isinstance(device, dict):
+                    continue
+                mac = normalize_mac(device.get("mac"))
+                if mac is None:
+                    continue
+                if str(device.get("connection") or "").strip().upper() != "WIFI":
+                    continue
+                ssid = normalize_wlan_ssid(device.get("interface"))
+                if ssid is None:
+                    continue
+                online = str(device.get("status") or "").strip().lower() == "online"
+                existing = report_wifi.get(mac)
+                if existing is None or (online and not existing.get("online")):
+                    report_wifi[mac] = {"ssid": ssid, "online": online}
+
+    records: list[dict[str, object]] = []
     try:
         entries = sorted(SYSFS_NET_PATH.iterdir())
     except OSError:
-        return macs
+        return records
     for entry in entries:
         try:
             raw = (entry / "address").read_text(encoding="ascii", errors="ignore")
         except OSError:
             continue
         mac = normalize_mac(raw)
-        if mac:
-            macs.add(mac)
-    return macs
+        if mac is None:
+            continue
+        wireless = (entry / "wireless").exists() or (entry / "phy80211").exists()
+        try:
+            operstate = (entry / "operstate").read_text(encoding="ascii", errors="ignore").strip().lower()
+        except OSError:
+            operstate = ""
+        match = report_wifi.get(mac)
+        ssid = str(match["ssid"]) if match is not None else None
+        if match is not None:
+            wireless = True
+        active = False
+        if wireless:
+            if match is not None and match.get("online"):
+                active = True
+            elif operstate in ("up", "unknown"):
+                active = True
+        records.append(
+            {
+                "interface": entry.name,
+                "mac": mac,
+                "ssid": ssid,
+                "wireless": wireless,
+                "active": active,
+            }
+        )
+    return records
+
+
+def local_host_macs() -> set[str]:
+    """Return normalized MAC addresses of this computer's network interfaces."""
+    return {
+        str(record["mac"])
+        for record in local_host_interfaces()
+        if record.get("mac")
+    }
+
+
+def _looks_like_wireless_interface(name: str) -> bool:
+    return bool(
+        re.match(r"^(?:wl|wlan|wifi|wlp|ath|ra\d|SSID)", name, re.IGNORECASE)
+    )
+
+
+def _normalize_protected_records(
+    protected: object | None,
+) -> tuple[bool, set[str], list[dict[str, object]]]:
+    """Normalize bare MAC sets (compat) or structured interface records.
+
+    Returns ``(legacy_mac_set, macs, records)``. A bare set/list of MAC strings
+    keeps the historical MAC-only safety behavior; structured records (dicts or
+    ``(interface, mac, ssid)`` tuples) are compared with ``mac_rule_key``.
+    """
+    if protected is None:
+        records = local_host_interfaces()
+        return (
+            False,
+            {str(record["mac"]) for record in records if record.get("mac")},
+            records,
+        )
+    if isinstance(protected, str):
+        raw_items: list[object] = [protected]
+    else:
+        try:
+            raw_items = list(protected)  # type: ignore[arg-type]
+        except TypeError:
+            raw_items = [protected]
+    if not raw_items or all(isinstance(item, str) for item in raw_items):
+        macs = set()
+        for item in raw_items:
+            mac = normalize_mac(item) or str(item).strip().lower().replace("-", ":")
+            if mac:
+                macs.add(mac)
+        return True, macs, []
+
+    records: list[dict[str, object]] = []
+    macs: set[str] = set()
+    for item in raw_items:
+        interface = ""
+        ssid_raw: object = None
+        wireless_raw: object = None
+        active_raw: object = None
+        mac_raw: object = None
+        if isinstance(item, dict):
+            interface = str(item.get("interface") or item.get("iface") or "")
+            mac_raw = item.get("mac")
+            ssid_raw = item.get("ssid")
+            wireless_raw = item.get("wireless")
+            active_raw = item.get("active")
+        elif isinstance(item, (tuple, list)):
+            if len(item) >= 3:
+                interface, mac_raw, ssid_raw = item[0], item[1], item[2]
+            elif len(item) == 2:
+                mac_raw, ssid_raw = item[0], item[1]
+            elif len(item) == 1:
+                mac_raw = item[0]
+        else:
+            interface = str(getattr(item, "interface", "") or "")
+            mac_raw = getattr(item, "mac", item)
+            ssid_raw = getattr(item, "ssid", None)
+            wireless_raw = getattr(item, "wireless", None)
+            active_raw = getattr(item, "active", None)
+        mac = normalize_mac(mac_raw)
+        if mac is None:
+            mac = str(mac_raw or "").strip().lower().replace("-", ":")
+        if not mac:
+            continue
+        ssid = normalize_wlan_ssid(ssid_raw)
+        if ssid is None:
+            ssid = normalize_wlan_ssid(interface)
+        if wireless_raw is None:
+            wireless = bool(ssid) or _looks_like_wireless_interface(interface)
+        else:
+            wireless = bool(wireless_raw)
+        if active_raw is None:
+            active = wireless
+        else:
+            active = bool(active_raw)
+        records.append(
+            {
+                "interface": interface,
+                "mac": mac,
+                "ssid": ssid,
+                "wireless": wireless,
+                "active": active,
+            }
+        )
+        macs.add(mac)
+    return False, macs, records
 
 
 def parse_wlan_mac_filter(html: str) -> dict[str, object]:
@@ -875,7 +1104,7 @@ def parse_wlan_mac_filter(html: str) -> dict[str, object]:
     for constructor, arg_string in JS_CALL_RE.findall(html):
         if constructor != "stMacFilter":
             continue
-        values = [js_unescape(value).strip() for value in JS_STRING_RE.findall(arg_string)]
+        values = [value.strip() for value in js_string_values(arg_string)]
         if len(values) < 4:
             continue
         domain, ssid_raw, device_name, mac_raw = values[:4]
@@ -999,10 +1228,11 @@ def collect_router_status(session: RouterReadSession) -> dict[str, object]:
 
 
 def format_voltage(raw: str) -> str:
+    text = sanitize_display_text(raw) or "-"
     try:
-        millivolts = float(raw)
+        millivolts = float(text)
     except (TypeError, ValueError):
-        return raw or "-"
+        return text
     return f"{millivolts / 1000:.2f} V"
 
 
@@ -1017,12 +1247,13 @@ def parse_number(raw: object) -> float | None:
 
 
 def health_color(text: str, level: str) -> str:
+    safe_text = sanitize_display_text(text)
     code = {"good": "32", "warn": "33", "bad": "31"}.get(level)
-    return color(text, code) if code else text
+    return color(safe_text, code) if code else safe_text
 
 
 def format_percent_health(raw: object) -> str:
-    text = str(raw or "-").strip()
+    text = sanitize_display_text(raw) or "-"
     value = parse_number(text)
     if value is None:
         return text
@@ -1036,7 +1267,7 @@ def format_percent_health(raw: object) -> str:
 
 
 def format_temperature_health(raw: object) -> str:
-    text = str(raw or "-").strip()
+    text = sanitize_display_text(raw)
     value = parse_number(text)
     if value is None:
         return "-" if not text else text
@@ -1050,7 +1281,7 @@ def format_temperature_health(raw: object) -> str:
 
 
 def format_optical_rx(raw: object) -> str:
-    text = str(raw or "-").strip()
+    text = sanitize_display_text(raw) or "-"
     value = parse_number(text)
     if value is None:
         return f"{text} dBm"
@@ -1090,24 +1321,25 @@ def security_level(security: str) -> str:
 
 
 def ellipsize(text: str, width: int) -> str:
+    safe_text = sanitize_display_text(text)
     if width <= 0:
         return ""
-    if len(text) <= width:
-        return text
+    if len(safe_text) <= width:
+        return safe_text
     if width == 1:
         return "…"
-    return text[: width - 1] + "…"
+    return safe_text[: width - 1] + "…"
 
 
 def short_wan_domain(domain: object, fallback: str = "WAN") -> str:
-    text = str(domain or "").strip()
+    text = sanitize_display_text(domain)
     match = re.search(
         r"(WANConnectionDevice\.\d+\.(?:WANPPPConnection|WANIPConnection)\.\d+)",
         text,
     )
     if match:
         return match.group(1)
-    return text or fallback
+    return text or sanitize_display_text(fallback) or "WAN"
 
 
 def format_wifi_lines(
@@ -1120,13 +1352,15 @@ def format_wifi_lines(
         return ["    No Wi-Fi entries found."]
     lines: list[str] = []
     for radio in radios:
+        if not isinstance(radio, dict):
+            continue
         state = "on" if radio.get("enabled") else "off"
         state_text = color(state, "1;32" if radio.get("enabled") else "1;33")
-        band = str(radio.get("band") or "Wi-Fi")
-        channel = str(radio.get("channel") or "-")
+        band = sanitize_display_text(radio.get("band")) or "Wi-Fi"
+        channel = sanitize_display_text(radio.get("channel")) or "-"
         channel_text = f"{channel} (auto)" if radio.get("auto_channel") else channel
-        standard = str(radio.get("standard") or "-")
-        security = str(radio.get("security") or "-")
+        standard = sanitize_display_text(radio.get("standard")) or "-"
+        security = sanitize_display_text(radio.get("security")) or "-"
         security_text = health_color(security, security_level(security))
         flags: list[str] = []
         if radio.get("hidden_ssid"):
@@ -1140,19 +1374,23 @@ def format_wifi_lines(
             lines.append(f"      Security : {security_text}")
             lines.append(f"      Features : {', '.join(flags) if flags else 'none'}")
             limits: list[str] = []
-            if radio.get("max_clients"):
-                limits.append(f"max clients {radio['max_clients']}")
-            if radio.get("transmit_power"):
-                limits.append(f"TX power {radio['transmit_power']}")
+            max_clients = sanitize_display_text(radio.get("max_clients"))
+            if max_clients:
+                limits.append(f"max clients {max_clients}")
+            transmit_power = sanitize_display_text(radio.get("transmit_power"))
+            if transmit_power:
+                limits.append(f"TX power {transmit_power}")
             if limits:
                 lines.append("      Limits   : " + " | ".join(limits))
             if clients is not None:
-                instance = str(radio.get("domain") or "").rsplit(".", 1)[-1]
+                radio_domain = sanitize_display_text(radio.get("domain"))
+                instance = radio_domain.rsplit(".", 1)[-1]
                 if instance.isdigit():
                     count = sum(
                         1
                         for client in clients
-                        if str(client.get("interface") or "") == f"SSID{instance}"
+                        if sanitize_display_text(client.get("interface"))
+                        == f"SSID{instance}"
                     )
                     lines.append(f"      Clients  : {count}")
         else:
@@ -1169,8 +1407,8 @@ def format_device_lines(devices: list[dict[str, str]]) -> list[str]:
     ordered = sorted(
         devices,
         key=lambda item: (
-            item.get("status", "").lower() != "online",
-            item.get("ip", ""),
+            sanitize_display_text(item.get("status")).lower() != "online",
+            sanitize_display_text(item.get("ip")),
         ),
     )
     headers = ("IP", "Hostname", "Connection", "Port", "Status", "MAC", "Details")
@@ -1178,29 +1416,31 @@ def format_device_lines(devices: list[dict[str, str]]) -> list[str]:
     plain_rows: list[tuple[str, ...]] = []
     rich_rows: list[tuple[str, ...]] = []
     for device in ordered:
+        if not isinstance(device, dict):
+            continue
         details_plain: list[str] = []
         details_rich: list[str] = []
-        rssi_raw = str(device.get("rssi_dbm") or "").strip()
+        rssi_raw = sanitize_display_text(device.get("rssi_dbm"))
         quality = signal_quality(rssi_raw)
         if quality:
             label, level = quality
             details_plain.append(f"{rssi_raw} dBm ({label})")
             details_rich.append(f"{rssi_raw} dBm ({health_color(label, level)})")
-        rate = str(device.get("rate_mbps") or "").strip()
+        rate = sanitize_display_text(device.get("rate_mbps"))
         if rate and rate != "0":
             details_plain.append(f"{rate} Mbps")
             details_rich.append(f"{rate} Mbps")
-        connected = str(device.get("connected") or "").strip()
+        connected = sanitize_display_text(device.get("connected"))
         if connected:
             details_plain.append(f"connected {connected}")
             details_rich.append(f"connected {connected}")
         fields = (
-            str(device.get("ip") or "-"),
-            str(device.get("hostname") or "-"),
-            str(device.get("connection") or "-"),
-            str(device.get("interface") or "-"),
-            str(device.get("status") or "-"),
-            str(device.get("mac") or "-"),
+            sanitize_display_text(device.get("ip")) or "-",
+            sanitize_display_text(device.get("hostname")) or "-",
+            sanitize_display_text(device.get("connection")) or "-",
+            sanitize_display_text(device.get("interface")) or "-",
+            sanitize_display_text(device.get("status")) or "-",
+            sanitize_display_text(device.get("mac")) or "-",
         )
         plain_rows.append((*fields, " | ".join(details_plain)))
         rich_rows.append((*fields, " | ".join(details_rich)))
@@ -1246,16 +1486,19 @@ def format_status_dashboard(data: dict[str, object]) -> str:
         device.get(key) for key in ("model", "hardware", "software", "uptime")
     ):
         lines.append("  Device")
-        model = str(device.get("model") or "unknown")
+        model = sanitize_display_text(device.get("model")) or "unknown"
         if model != EXPECTED_MODEL:
             model = f"{model} (unsupported)"
         lines.append(f"    Model    : {model}")
-        if device.get("hardware"):
-            lines.append(f"    Hardware : {device['hardware']}")
-        if device.get("software"):
-            lines.append(f"    Software : {device['software']}")
-        if device.get("uptime"):
-            lines.append(f"    Uptime   : {device['uptime']}")
+        hardware = sanitize_display_text(device.get("hardware"))
+        if hardware:
+            lines.append(f"    Hardware : {hardware}")
+        software = sanitize_display_text(device.get("software"))
+        if software:
+            lines.append(f"    Software : {software}")
+        uptime = sanitize_display_text(device.get("uptime"))
+        if uptime:
+            lines.append(f"    Uptime   : {uptime}")
             uptime_s = device.get("uptime_s")
             if isinstance(uptime_s, int):
                 lines.append(f"    Last boot: {format_boot_time(uptime_s)}")
@@ -1267,13 +1510,15 @@ def format_status_dashboard(data: dict[str, object]) -> str:
 
     pon = data.get("pon") or {}
     if isinstance(pon, dict) and pon.get("status"):
-        state = str(pon["status"])
-        label = PON_STATE_LABELS.get(state)
-        state_text = f"{state} ({label})" if label else state
-        level = "good" if state == "O5" else "bad" if state in ("O6", "O7") else "warn"
-        ont_id = f" | ONT {pon['ont_id']}" if pon.get("ont_id") else ""
-        lines.append("  PON")
-        lines.append(f"    Status   : {health_color(state_text, level)}{ont_id}")
+        state = sanitize_display_text(pon.get("status"))
+        if state:
+            label = PON_STATE_LABELS.get(state)
+            state_text = f"{state} ({label})" if label else state
+            level = "good" if state == "O5" else "bad" if state in ("O6", "O7") else "warn"
+            ont_id_value = sanitize_display_text(pon.get("ont_id"))
+            ont_id = f" | ONT {ont_id_value}" if ont_id_value else ""
+            lines.append("  PON")
+            lines.append(f"    Status   : {health_color(state_text, level)}{ont_id}")
 
     wan = data.get("wan") or {}
     if isinstance(wan, dict):
@@ -1282,63 +1527,72 @@ def format_status_dashboard(data: dict[str, object]) -> str:
             lines.append("  WAN (PPPoE)")
             for row in pppoe:
                 row_dict = row if isinstance(row, dict) else {}
-                status = str(row_dict.get("status") or "unknown")
+                status = sanitize_display_text(row_dict.get("status")) or "unknown"
                 status_text = health_color(status, "good" if status == "Connected" else "warn")
                 lines.append(
                     f"    Connection : {short_wan_domain(row_dict.get('domain'), 'WANPPPConnection')}"
                 )
+                ip = sanitize_display_text(row_dict.get("ip")) or "-"
+                gateway = sanitize_display_text(row_dict.get("gateway")) or "-"
                 lines.append(
-                    f"    Status     : {status_text} | IP: {row_dict.get('ip') or '-'} "
-                    f"| Gateway: {row_dict.get('gateway') or '-'}"
+                    f"    Status     : {status_text} | IP: {ip} "
+                    f"| Gateway: {gateway}"
                 )
-                lines.append(f"    DNS        : {row_dict.get('dns') or '-'}")
+                dns = sanitize_display_text(row_dict.get("dns")) or "-"
+                lines.append(f"    DNS        : {dns}")
                 details = []
-                if row_dict.get("uptime"):
-                    details.append(f"Uptime: {row_dict['uptime']}")
-                if row_dict.get("ac"):
-                    details.append(f"AC: {row_dict['ac']}")
-                if row_dict.get("trigger"):
-                    details.append(f"Trigger: {row_dict['trigger']}")
+                uptime = sanitize_display_text(row_dict.get("uptime"))
+                if uptime:
+                    details.append(f"Uptime: {uptime}")
+                ac = sanitize_display_text(row_dict.get("ac"))
+                if ac:
+                    details.append(f"AC: {ac}")
+                trigger = sanitize_display_text(row_dict.get("trigger"))
+                if trigger:
+                    details.append(f"Trigger: {trigger}")
                 if details:
                     lines.append("    Session    : " + " | ".join(details))
-                error = str(row_dict.get("error") or "")
+                error = sanitize_display_text(row_dict.get("error"))
                 if error and error != "ERROR_NONE":
                     lines.append(color(f"    Error      : {error}", "33"))
         else:
             lines.append("  WAN")
             lines.append("    No PPPoE WAN entries found.")
-        other_ip = [
-            row
-            for row in (wan.get("ip") or [])
-            if isinstance(row, dict)
-            and row.get("ip")
-            and row.get("ip") != "0.0.0.0"
-        ]
+        other_ip: list[tuple[dict[str, object], str]] = []
+        for row in (wan.get("ip") or []):
+            if not isinstance(row, dict):
+                continue
+            ip = sanitize_display_text(row.get("ip"))
+            if ip and ip != "0.0.0.0":
+                other_ip.append((row, ip))
         if other_ip:
             lines.append("  Other WAN")
-            for row in other_ip:
-                status = str(row.get("status") or "unknown")
+            for row, ip in other_ip:
+                status = sanitize_display_text(row.get("status")) or "unknown"
                 status_text = health_color(status, "good" if status == "Connected" else "warn")
                 lines.append(
                     f"    {short_wan_domain(row.get('domain'), 'WANIPConnection')}: "
-                    f"{status_text} ({row.get('ip')})"
+                    f"{status_text} ({ip})"
                 )
 
     optical = data.get("optical") or {}
     if isinstance(optical, dict) and any(
         optical.get(key) for key in ("link", "rx_power_dbm", "tx_power_dbm")
     ):
-        link = str(optical.get("link") or "-")
+        link = sanitize_display_text(optical.get("link")) or "-"
         link_text = health_color(link, "good" if link.lower() == "ok" else "warn")
+        tx_power = sanitize_display_text(optical.get("tx_power_dbm")) or "-"
+        los = sanitize_display_text(optical.get("los")) or "-"
+        bias = sanitize_display_text(optical.get("bias_ma")) or "-"
         lines.append("  Fiber / Optical")
         lines.append(
             f"    Link     : {link_text} | Rx: {format_optical_rx(optical.get('rx_power_dbm'))} | "
-            f"Tx: {optical.get('tx_power_dbm') or '-'} dBm | LOS: {optical.get('los') or '-'}"
+            f"Tx: {tx_power} dBm | LOS: {los}"
         )
         lines.append(
             f"    Temp     : {format_temperature_health(optical.get('temperature_c'))} | "
             f"Voltage: {format_voltage(str(optical.get('voltage_mv') or ''))} | "
-            f"Bias: {optical.get('bias_ma') or '-'} mA"
+            f"Bias: {bias} mA"
         )
 
     lines.append("  Wi-Fi")
@@ -1348,7 +1602,8 @@ def format_status_dashboard(data: dict[str, object]) -> str:
     online_count = sum(
         1
         for device in devices
-        if isinstance(device, dict) and str(device.get("status", "")).lower() == "online"
+        if isinstance(device, dict)
+        and sanitize_display_text(device.get("status")).lower() == "online"
     )
     total_devices = len(devices)
     device_summary = (
@@ -1366,13 +1621,13 @@ def format_status_dashboard(data: dict[str, object]) -> str:
             if not isinstance(row, dict):
                 continue
             state = "enabled" if row.get("enabled") else "disabled"
-            lines.append(
-                f"    {row.get('ip') or '-'} -> {row.get('mac') or '-'} ({state})"
-            )
+            ip = sanitize_display_text(row.get("ip")) or "-"
+            mac = sanitize_display_text(row.get("mac")) or "-"
+            lines.append(f"    {ip} -> {mac} ({state})")
 
     for error in data.get("errors") or []:
-        lines.append(color(f"  Warning: {error}", "33"))
-
+        safe_error = sanitize_display_text(error)
+        lines.append(color(f"  Warning: {safe_error}", "33"))
     lines.append(color("================================", "36"))
     return "\n".join(lines)
 
@@ -1389,7 +1644,8 @@ def format_devices_report(report: dict[str, object]) -> str:
     lines.append(f"  Devices  : {summary}")
     lines.extend(format_device_lines(devices))  # type: ignore[arg-type]
     for error in report.get("errors") or []:
-        lines.append(color(f"  Warning: {error}", "33"))
+        safe_error = sanitize_display_text(error)
+        lines.append(color(f"  Warning: {safe_error}", "33"))
     lines.append(color("================================", "36"))
     return "\n".join(lines)
 
@@ -1411,7 +1667,8 @@ def format_wifi_report(report: dict[str, object]) -> str:
     lines.append(f"  Connected Wi-Fi clients: {len(clients)}")
     lines.extend(format_device_lines(clients))  # type: ignore[arg-type]
     for error in report.get("errors") or []:
-        lines.append(color(f"  Warning: {error}", "33"))
+        safe_error = sanitize_display_text(error)
+        lines.append(color(f"  Warning: {safe_error}", "33"))
     lines.append(color("================================", "36"))
     return "\n".join(lines)
 
@@ -1456,10 +1713,12 @@ def format_mac_filter_report(report: dict[str, object]) -> str:
         for index, rule in enumerate(rules, 1):
             if not isinstance(rule, dict):
                 continue
-            name = str(rule.get("device_name") or "-")
+            name = sanitize_display_text(rule.get("device_name")) or "-"
+            rule_ssid = sanitize_display_text(rule.get("ssid")) or "?"
+            rule_mac = sanitize_display_text(rule.get("mac")) or "?"
             lines.append(
-                f"    {index}) {str(rule.get('ssid') or '?'):<7} "
-                f"{str(rule.get('mac') or '?'):<17} {name}"
+                f"    {index}) {rule_ssid:<7} "
+                f"{rule_mac:<17} {name}"
             )
     elif available:
         lines.append(color("  MAC filter rules: none", "2"))
@@ -1474,21 +1733,26 @@ def format_mac_filter_report(report: dict[str, object]) -> str:
         for index, device in enumerate(wifi_devices, 1):
             listed = any(_device_matches_rule(device, rule) for rule in rules if isinstance(rule, dict))
             tag = "listed" if listed else "not listed"
-            hostname = ellipsize(str(device.get("hostname") or "--"), 22)
-            status = str(device.get("status") or "--")
-            status_text = "Online" if status.lower() == "online" else status
-            iface = normalize_wlan_ssid(device.get("interface")) or str(
-                device.get("interface") or "?"
+            hostname = ellipsize(
+                sanitize_display_text(device.get("hostname")) or "--", 22
             )
+            status = sanitize_display_text(device.get("status")) or "--"
+            status_text = "Online" if status.lower() == "online" else status
+            raw_interface = device.get("interface")
+            iface = normalize_wlan_ssid(raw_interface) or (
+                sanitize_display_text(raw_interface) or "?"
+            )
+            device_mac = sanitize_display_text(device.get("mac")) or "?"
             lines.append(
-                f"    {index}) {hostname:<22} {str(device.get('mac') or '?'):<17} "
+                f"    {index}) {hostname:<22} {device_mac:<17} "
                 f"{iface:<8} {status_text:<7} [{tag}]"
             )
     else:
         lines.append(color("  Wi-Fi devices: none", "2"))
 
     for error in report.get("errors") or []:
-        lines.append(color(f"  Warning: {error}", "33"))
+        safe_error = sanitize_display_text(error)
+        lines.append(color(f"  Warning: {safe_error}", "33"))
     lines.append(color("================================", "36"))
     return "\n".join(lines)
 
@@ -1519,7 +1783,7 @@ def format_management_screen(
         lines.append("    6 Add rule by MAC")
         lines.append("    0 Back to home")
     if message:
-        lines.append(color(f"  {message}", "31"))
+        lines.append(color(f"  {sanitize_display_text(message)}", "31"))
     return lines
 
 
@@ -1546,7 +1810,11 @@ def _show_readonly(
     finally:
         close_router_connections(opener)
     if as_json:
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                sanitize_display_payload(payload), indent=2, ensure_ascii=False
+            )
+        )
     else:
         print(formatter(payload))
     return payload
@@ -1693,6 +1961,7 @@ def add_wlan_mac_rule(
     if norm_ssid is None:
         raise ValueError(f"Invalid Wi-Fi SSID: {ssid!r}")
     name = sanitize_rule_name(device_name, norm_mac)
+    display_name = sanitize_display_text(device_name) or norm_mac
     token = fetch_csrf_token(opener, base, WLAN_MAC_FILTER_PATH)
     _post_wlan_mac_filter_form(
         opener,
@@ -1708,7 +1977,12 @@ def add_wlan_mac_rule(
         },
         label="Wi-Fi MAC filter add",
     )
-    logger.info("Added Wi-Fi MAC filter rule %s on %s (%s).", norm_mac, norm_ssid, name)
+    logger.info(
+        "Added Wi-Fi MAC filter rule %s on %s (%s).",
+        norm_mac,
+        norm_ssid,
+        display_name,
+    )
 
 
 def delete_wlan_mac_rule(
@@ -1800,7 +2074,7 @@ def wlan_rule_exists(
 
 def mac_filter_whitelist_problem(
     filter_state: dict[str, object],
-    protected_macs: set[str] | None = None,
+    protected_macs: object | None = None,
 ) -> str | None:
     """Return why whitelist mode would be unsafe, or None when it is safe."""
     rules = _filter_rules(filter_state)
@@ -1809,17 +2083,50 @@ def mac_filter_whitelist_problem(
             "Refusing whitelist mode with no allow rules: every Wi-Fi device "
             "would be blocked. Add an allow rule first."
         )
-    protected = local_host_macs() if protected_macs is None else set(protected_macs)
-    if not protected:
+    legacy, protected, records = _normalize_protected_records(protected_macs)
+    if legacy:
+        if not protected:
+            return (
+                "Cannot determine this computer's MAC address; refusing whitelist "
+                "mode without a safety allow rule."
+            )
+        if not any(normalize_mac(rule.get("mac")) in protected for rule in rules):
+            listed = ", ".join(sorted(protected))
+            return (
+                "Refusing whitelist mode without an allow rule for this computer's "
+                f"MAC ({listed}). Add an allow rule for it first."
+            )
+        return None
+
+    active_records: list[dict[str, object]] = []
+    unknown_records: list[dict[str, object]] = []
+    for record in records:
+        if record.get("wireless") is False or record.get("active") is False:
+            continue
+        if not record.get("ssid"):
+            unknown_records.append(record)
+            continue
+        active_records.append(record)
+    if unknown_records or not active_records:
         return (
-            "Cannot determine this computer's MAC address; refusing whitelist "
-            "mode without a safety allow rule."
+            "Cannot determine this computer's active Wi-Fi interface/SSID; "
+            "refusing whitelist mode without a matching allow rule."
         )
-    if not any(normalize_mac(rule.get("mac")) in protected for rule in rules):
-        listed = ", ".join(sorted(protected))
+    missing: list[dict[str, object]] = []
+    rule_keys = {
+        mac_rule_key(rule.get("mac"), rule.get("ssid")) for rule in rules
+    }
+    for record in active_records:
+        key = mac_rule_key(record.get("mac"), record.get("ssid"))
+        if key not in rule_keys:
+            missing.append(record)
+    if missing:
+        listed = ", ".join(
+            f"{record.get('mac')} on {record.get('ssid')}" for record in missing
+        )
         return (
             "Refusing whitelist mode without an allow rule for this computer's "
-            f"MAC ({listed}). Add an allow rule for it first."
+            f"Wi-Fi interface/SSID ({listed}). Add an allow rule for it first."
         )
     return None
 
@@ -1827,13 +2134,13 @@ def mac_filter_whitelist_problem(
 def mac_filter_add_problem(
     filter_state: dict[str, object],
     mac: object,
-    protected_macs: set[str] | None = None,
+    protected_macs: object | None = None,
 ) -> str | None:
     norm_mac = normalize_mac(mac)
     if norm_mac is None:
         return f"Invalid MAC address: {mac!r}"
     policy = str(filter_state.get("policy") or "blacklist")
-    protected = local_host_macs() if protected_macs is None else set(protected_macs)
+    _, protected, _ = _normalize_protected_records(protected_macs)
     if policy != "whitelist" and norm_mac in protected:
         return (
             f"Refusing to block this computer's MAC ({norm_mac}). "
@@ -1845,18 +2152,38 @@ def mac_filter_add_problem(
 def mac_filter_remove_problem(
     filter_state: dict[str, object],
     rule: dict[str, str],
-    protected_macs: set[str] | None = None,
+    protected_macs: object | None = None,
 ) -> str | None:
     policy = str(filter_state.get("policy") or "blacklist")
     if policy != "whitelist":
         return None
-    rule_mac = normalize_mac(rule.get("mac"))
-    protected = local_host_macs() if protected_macs is None else set(protected_macs)
-    if rule_mac in protected:
-        return (
-            f"Refusing to remove the whitelist rule for this computer's MAC "
-            f"({rule_mac}); it would lock you out."
-        )
+    legacy, protected, records = _normalize_protected_records(protected_macs)
+    rule_key = mac_rule_key(rule.get("mac"), rule.get("ssid"))
+    if legacy:
+        rule_mac = normalize_mac(rule.get("mac"))
+        if rule_mac in protected:
+            return (
+                f"Refusing to remove the whitelist rule for this computer's MAC "
+                f"({rule_mac}); it would lock you out."
+            )
+    else:
+        for record in records:
+            if record.get("mac") != rule_key[0]:
+                continue
+            if record.get("wireless") is False or record.get("active") is False:
+                continue
+            if not record.get("ssid"):
+                return (
+                    "Cannot determine this computer's active Wi-Fi interface/SSID "
+                    f"for MAC {rule_key[0]}; refusing to remove the whitelist rule."
+                )
+            record_key = mac_rule_key(record.get("mac"), record.get("ssid"))
+            if record_key == rule_key:
+                return (
+                    "Refusing to remove the whitelist rule for this computer's "
+                    f"Wi-Fi interface/SSID ({record_key[0]} on {record_key[1]}); "
+                    "it would lock you out."
+                )
     if bool(filter_state.get("enabled")) and len(_filter_rules(filter_state)) <= 1:
         return "Refusing to remove the last whitelist rule while the filter is enabled."
     return None
@@ -1878,13 +2205,17 @@ def run_management_menu(
     password: str,
     *,
     report_fetcher=None,
-    protected_macs: set[str] | None = None,
+    protected_macs: object | None = None,
 ) -> None:
     """Interactive Wi-Fi access control (list/add/remove/enable/policy)."""
     fetcher = report_fetcher or fetch_wlan_mac_filter_report
-    protected = local_host_macs() if protected_macs is None else set(protected_macs)
     report: dict[str, object] | None = None
     message: str | None = None
+
+    def current_protected(current: dict[str, object] | None) -> object:
+        if protected_macs is not None:
+            return protected_macs
+        return local_host_interfaces(current)
 
     def refresh(current: dict[str, object] | None) -> dict[str, object] | None:
         try:
@@ -1892,7 +2223,7 @@ def run_management_menu(
         except Exception as exc:
             logger.error("Could not refresh Wi-Fi access control: %s", exc)
             nonlocal message
-            message = f"FAILED to refresh: {exc}"
+            message = f"FAILED to refresh: {sanitize_display_text(exc)}"
             return current
 
     def pick_index(count: int, label: str) -> int | None:
@@ -1918,7 +2249,7 @@ def run_management_menu(
                 report = fetcher(base, username, password)
             except Exception as exc:
                 logger.error("Could not load Wi-Fi access control: %s", exc)
-                print(color(f"  FAILED: {exc}", "31"))
+                print(color(f"  FAILED: {sanitize_display_text(exc)}", "31"))
                 return
             message = None
 
@@ -1955,9 +2286,11 @@ def run_management_menu(
             print()
             for idx, device in enumerate(devices, 1):
                 print(
-                    f"    {idx}) {str(device.get('hostname') or '--')}  "
-                    f"{device.get('mac')}  {device.get('interface')}  "
-                    f"{device.get('status')}"
+                    f"    {idx}) "
+                    f"{sanitize_display_text(device.get('hostname')) or '--'}  "
+                    f"{sanitize_display_text(device.get('mac'))}  "
+                    f"{sanitize_display_text(device.get('interface'))}  "
+                    f"{sanitize_display_text(device.get('status'))}"
                 )
             index = pick_index(len(devices), "device")
             if index is None:
@@ -1972,14 +2305,16 @@ def run_management_menu(
             if wlan_rule_exists(state, mac, ssid):
                 message = f"Rule already exists for {mac} on {ssid}."
                 continue
-            problem = mac_filter_add_problem(state, mac, protected)
+            problem = mac_filter_add_problem(state, mac, current_protected(report))
             if problem:
                 message = problem
                 continue
             verb = "allow" if policy == "whitelist" else "block"
-            name = sanitize_rule_name(device.get("hostname"), mac)
+            raw_name = device.get("hostname")
+            name = sanitize_rule_name(raw_name, mac)
+            display_name = sanitize_display_text(raw_name) or mac
             confirm = (
-                f"Add {verb} rule for {name} ({mac}) on {ssid}? "
+                f"Add {verb} rule for {display_name} ({mac}) on {ssid}? "
                 "[y/N]: "
             )
             try:
@@ -2005,11 +2340,11 @@ def run_management_menu(
                     fresh_state, mac, ssid
                 ):
                     raise RuntimeError("router did not accept the new rule")
-                message = f"Added {verb} rule: {mac} on {ssid} ({name})."
+                message = f"Added {verb} rule: {mac} on {ssid} ({display_name})."
             except Exception as exc:
                 logger.error("Failed to add Wi-Fi MAC rule: %s", exc)
                 report = refresh(report)
-                message = f"FAILED: {exc}"
+                message = f"FAILED: {sanitize_display_text(exc)}"
             continue
 
         if choice == "3":
@@ -2019,25 +2354,26 @@ def run_management_menu(
             print()
             for idx, rule in enumerate(rules, 1):
                 print(
-                    f"    {idx}) {rule.get('ssid') or '?'}  "
-                    f"{rule.get('mac') or '?'}  "
-                    f"{rule.get('device_name') or '-'}"
+                    f"    {idx}) {sanitize_display_text(rule.get('ssid')) or '?'}  "
+                    f"{sanitize_display_text(rule.get('mac')) or '?'}  "
+                    f"{sanitize_display_text(rule.get('device_name')) or '-'}"
                 )
             index = pick_index(len(rules), "rule")
             if index is None:
                 message = "Cancelled."
                 continue
             rule = rules[index]
-            problem = mac_filter_remove_problem(state, rule, protected)
+            problem = mac_filter_remove_problem(state, rule, current_protected(report))
             if problem:
                 message = problem
                 continue
-            mac = str(rule.get("mac") or "?")
-            ssid = str(rule.get("ssid") or "?")
+            mac = sanitize_display_text(rule.get("mac")) or "?"
+            ssid = sanitize_display_text(rule.get("ssid")) or "?"
+            rule_name = sanitize_display_text(rule.get("device_name")) or mac
             domain = str(rule.get("domain") or "")
             try:
                 answer = read_key(
-                    f"  Remove rule for {rule.get('device_name') or mac} "
+                    f"  Remove rule for {rule_name} "
                     f"({mac}) on {ssid}? [y/N]: "
                 )
             except (EOFError, KeyboardInterrupt):
@@ -2065,7 +2401,7 @@ def run_management_menu(
             except Exception as exc:
                 logger.error("Failed to remove Wi-Fi MAC rule: %s", exc)
                 report = refresh(report)
-                message = f"FAILED: {exc}"
+                message = f"FAILED: {sanitize_display_text(exc)}"
             continue
 
         if choice == "4":
@@ -2083,7 +2419,7 @@ def run_management_menu(
                 target_enabled = False
             else:
                 if policy == "whitelist":
-                    problem = mac_filter_whitelist_problem(state, protected)
+                    problem = mac_filter_whitelist_problem(state, current_protected(report))
                     if problem:
                         message = problem
                         continue
@@ -2130,13 +2466,13 @@ def run_management_menu(
             except Exception as exc:
                 logger.error("Failed to update Wi-Fi MAC filter: %s", exc)
                 report = refresh(report)
-                message = f"FAILED: {exc}"
+                message = f"FAILED: {sanitize_display_text(exc)}"
             continue
 
         if choice == "5":
             target_policy = "blacklist" if policy == "whitelist" else "whitelist"
             if target_policy == "whitelist":
-                problem = mac_filter_whitelist_problem(state, protected)
+                problem = mac_filter_whitelist_problem(state, current_protected(report))
                 if problem:
                     message = problem
                     continue
@@ -2178,7 +2514,7 @@ def run_management_menu(
             except Exception as exc:
                 logger.error("Failed to switch Wi-Fi MAC filter policy: %s", exc)
                 report = refresh(report)
-                message = f"FAILED: {exc}"
+                message = f"FAILED: {sanitize_display_text(exc)}"
             continue
 
         if choice == "6":
@@ -2187,17 +2523,19 @@ def run_management_menu(
                 raw_mac = read_line("  MAC address (e.g. aa:bb:cc:dd:ee:ff): ")
                 mac = normalize_mac(raw_mac)
                 if mac is None:
-                    message = f"Invalid MAC address: {raw_mac!r}"
+                    message = (
+                        f"Invalid MAC address: {sanitize_display_text(raw_mac)!r}"
+                    )
                     continue
                 raw_ssid = read_line("  SSID (1-8 or SSID-N) [SSID-1]: ")
                 ssid = normalize_wlan_ssid(raw_ssid or "SSID-1")
                 if ssid is None:
-                    message = f"Invalid SSID: {raw_ssid!r}"
+                    message = f"Invalid SSID: {sanitize_display_text(raw_ssid)!r}"
                     continue
                 if wlan_rule_exists(state, mac, ssid):
                     message = f"Rule already exists for {mac} on {ssid}."
                     continue
-                problem = mac_filter_add_problem(state, mac, protected)
+                problem = mac_filter_add_problem(state, mac, current_protected(report))
                 if problem:
                     message = problem
                     continue
@@ -2206,10 +2544,11 @@ def run_management_menu(
                 print()
                 return
             name = sanitize_rule_name(raw_name, mac)
+            display_name = sanitize_display_text(raw_name) or mac
             verb = "allow" if policy == "whitelist" else "block"
             try:
                 answer = read_key(
-                    f"  Add {verb} rule {mac} on {ssid} ({name})? [y/N]: "
+                    f"  Add {verb} rule {mac} on {ssid} ({display_name})? [y/N]: "
                 )
             except (EOFError, KeyboardInterrupt):
                 answer = ""
@@ -2232,11 +2571,11 @@ def run_management_menu(
                     fresh_state, mac, ssid
                 ):
                     raise RuntimeError("router did not accept the new rule")
-                message = f"Added {verb} rule: {mac} on {ssid} ({name})."
+                message = f"Added {verb} rule: {mac} on {ssid} ({display_name})."
             except Exception as exc:
                 logger.error("Failed to add Wi-Fi MAC rule: %s", exc)
                 report = refresh(report)
-                message = f"FAILED: {exc}"
+                message = f"FAILED: {sanitize_display_text(exc)}"
             continue
 
         message = "Invalid choice (use 1-6, or 0 to go back)."
@@ -2524,7 +2863,7 @@ def load_cached_public_ip(
 
 def format_history_duration(raw: str) -> str:
     """Normalize a stored history duration for display (whole seconds)."""
-    text = raw.strip()
+    text = sanitize_display_text(raw)
     if re.fullmatch(r"<[0-9]+(?:\.[0-9]+)?s", text):
         return "<1s"
     match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)s", text)
@@ -2595,8 +2934,8 @@ def ip_session_fields(current_ip: str | None) -> tuple[str, str]:
     session = current_ip_session(current_ip)
     if not session:
         return "not recorded", "unknown"
-    changed = str(session.get("timestamp") or "not recorded")
-    mode = str(session.get("mode") or "").strip()
+    changed = sanitize_display_text(session.get("timestamp") or "not recorded")
+    mode = sanitize_display_text(session.get("mode") or "").strip()
     if mode:
         changed += f" ({mode})"
     age_s = session.get("age_s")
@@ -2681,7 +3020,7 @@ def format_device_uptime(
             "%Y-%m-%d %H:%M:%S", time.localtime(boot_at)
         )
         return format_uptime(uptime_s), boot_text
-    uptime = str(device_info.get("uptime") or "").strip()
+    uptime = sanitize_display_text(device_info.get("uptime") or "")
     if uptime:
         return uptime, "unknown"
     return "unavailable", "unknown"
@@ -2693,7 +3032,7 @@ def compact_timestamp(value: str, now: float | None = None) -> str:
     Today's timestamps show only HH:MM:SS; older ones show MM-DD HH:MM.
     Non-timestamp values (``unknown``, ``not recorded``) pass through.
     """
-    text = value.strip()
+    text = sanitize_display_text(value)
     match = re.fullmatch(
         r"(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})(?:\s+\([^)]*\))?", text
     )
@@ -2713,10 +3052,12 @@ def format_home_header(
 ) -> str:
     """Return the single-line compact home header: model · IP · time on IP."""
     reference = time.time() if now is None else now
+    safe_ip = sanitize_display_text(current_ip)
     _, age_text = ip_session_display(current_ip, device_info, now=reference)
-    line = f"Huawei {EXPECTED_MODEL} · {current_ip or 'IP unknown'}"
-    if current_ip and age_text and age_text not in ("unknown", "unavailable"):
-        line += f" · {age_text}"
+    safe_age = sanitize_display_text(age_text)
+    line = f"Huawei {EXPECTED_MODEL} · {safe_ip or 'IP unknown'}"
+    if safe_ip and safe_age and safe_age not in ("unknown", "unavailable"):
+        line += f" · {safe_age}"
     return line
 
 
@@ -2728,9 +3069,10 @@ def show_ip_history(count: int = 10, current_ip: str | None = None) -> None:
     lines: list[str] = []
     read_error = None
     try:
-        lines = read_history_lines()
+        lines = [sanitize_display_text(line) for line in read_history_lines()]
     except Exception as exc:
-        read_error = str(exc)
+        read_error = sanitize_display_text(exc)
+    safe_current_ip = sanitize_display_text(current_ip)
     if read_error:
         print(f"  Could not read IP history: {read_error}")
     elif not lines:
@@ -2751,10 +3093,10 @@ def show_ip_history(count: int = 10, current_ip: str | None = None) -> None:
             f"{'Mode':<6} Duration"
         )
         current_index: int | None = None
-        if current_ip:
+        if safe_current_ip:
             for index in range(len(parsed_selected) - 1, -1, -1):
                 parsed = parsed_selected[index]
-                if parsed and parsed["new"] == current_ip:
+                if parsed and parsed["new"] == safe_current_ip:
                     current_index = index
                     break
         print(color(header, "1"))
@@ -2771,17 +3113,17 @@ def show_ip_history(count: int = 10, current_ip: str | None = None) -> None:
                 print(color(row + "  <- current", "1;32"))
             else:
                 print(row)
-        if current_ip:
+        if safe_current_ip:
             recorded = {
                 ip
                 for parsed in (parse_history_line(line) for line in lines)
                 if parsed
                 for ip in (parsed["old"], parsed["new"])
             }
-            if current_ip not in recorded:
+            if safe_current_ip not in recorded:
                 print(
                     color(
-                        f"  Warning: current IP {current_ip} is not in recorded history.",
+                        f"  Warning: current IP {safe_current_ip} is not in recorded history.",
                         "33",
                     )
                 )
@@ -3490,7 +3832,12 @@ def reconnect_wan(
     password: str,
     wan_domain: str,
 ) -> None:
-    """Cycle PPPoE Enable=0 -> wait 2s -> Enable=1 (always re-enables in finally)."""
+    """Cycle PPPoE Enable=0 -> wait 2s -> Enable=1 (always re-enables in finally).
+
+    A failed disable is only fatal if the final re-enable also fails; when the
+    WAN is successfully re-enabled the recovered state is reported and the
+    caller continues normally.
+    """
     logger.info("Disabling WAN %s...", wan_domain)
     disable_error: Exception | None = None
     try:
@@ -3510,7 +3857,11 @@ def reconnect_wan(
                 ) from disable_error
             raise
     if disable_error is not None:
-        raise disable_error
+        logger.warning(
+            "Initial WAN %s disable failed (%s); re-enable succeeded, continuing.",
+            wan_domain,
+            disable_error,
+        )
 
 
 def trigger_reboot(
@@ -4047,7 +4398,9 @@ def format_menu_lines(
 
 def format_menu_hint(message: str | None = None) -> str:
     if message:
-        return color(f"  {message}", "31")
+        safe_message = sanitize_display_text(message)
+        if safe_message:
+            return color(f"  {safe_message}", "31")
     return color("  ↑↓/←→ move · Enter run · 1-6/0 quick select", "2")
 
 
@@ -4232,46 +4585,76 @@ def run_interactive_menu(
                     if run_dry:
                         print(color("================================", "36"))
                         print(color("  DRY RUN COMPLETE (no changes)", "1;36"))
-                        print(f"  Current IP : {old_ip or 'unknown'}")
+                        print(f"  Current IP : {sanitize_display_text(old_ip) or 'unknown'}")
                         print(f"  Elapsed    : {format_duration(elapsed)}")
                         print(color("================================", "36"))
                     elif changed and new_ip and old_ip and new_ip != old_ip:
                         ping_res = check_latency_ms()
                         print(color("================================", "32"))
                         print(color("  SUCCESS! Public IP Changed", "1;32"))
-                        print(f"  Old IP  : {old_ip}")
-                        print(color(f"  New IP  : {new_ip}", "1;32"))
+                        print(f"  Old IP  : {sanitize_display_text(old_ip)}")
+                        print(
+                            color(
+                                f"  New IP  : {sanitize_display_text(new_ip)}",
+                                "1;32",
+                            )
+                        )
                         if ping_res:
-                            print(f"  Latency : {ping_res[1]:.1f} ms ({ping_res[0]})")
+                            print(
+                                f"  Latency : {ping_res[1]:.1f} ms "
+                                f"({sanitize_display_text(ping_res[0])})"
+                            )
                         print(f"  Elapsed : {format_duration(elapsed)}")
                         print(color("================================", "32"))
-                        notify("Router IP Changed", f"{old_ip} -> {new_ip} ({format_duration(elapsed)})")
+                        notify(
+                            "Router IP Changed",
+                            f"{sanitize_display_text(old_ip)} -> "
+                            f"{sanitize_display_text(new_ip)} ({format_duration(elapsed)})",
+                        )
                         old_ip = new_ip
                         ip_checked_at = time.strftime("%H:%M:%S")
                     elif changed and new_ip:
                         ping_res = check_latency_ms()
                         print(color("================================", "32"))
                         print(color("  SUCCESS! Router is back online", "1;32"))
-                        print(color(f"  New IP  : {new_ip}", "1;32"))
+                        print(
+                            color(
+                                f"  New IP  : {sanitize_display_text(new_ip)}",
+                                "1;32",
+                            )
+                        )
                         if ping_res:
-                            print(f"  Latency : {ping_res[1]:.1f} ms ({ping_res[0]})")
+                            print(
+                                f"  Latency : {ping_res[1]:.1f} ms "
+                                f"({sanitize_display_text(ping_res[0])})"
+                            )
                         print(f"  Elapsed : {format_duration(elapsed)}")
                         print(color("================================", "32"))
-                        notify("Router Back Online", f"IP: {new_ip} ({format_duration(elapsed)})")
+                        notify(
+                            "Router Back Online",
+                            f"IP: {sanitize_display_text(new_ip)} "
+                            f"({format_duration(elapsed)})",
+                        )
                         old_ip = new_ip
                         ip_checked_at = time.strftime("%H:%M:%S")
                     else:
                         if new_ip is None:
                             print(color("================================", "31"))
                             print(color("  FAILED (no new IP returned; check log)", "1;31"))
-                            print(f"  Old IP  : {old_ip or 'unknown'}")
+                            print(
+                                f"  Old IP  : {sanitize_display_text(old_ip) or 'unknown'}"
+                            )
                             print(f"  Elapsed : {format_duration(elapsed)}")
                             print(color("================================", "31"))
                         else:
                             print(color("================================", "33"))
                             print(color("  DONE (IP did NOT change)", "1;33"))
-                            print(f"  Old IP  : {old_ip or 'unknown'}")
-                            print(f"  New IP  : {new_ip or 'unknown'}")
+                            print(
+                                f"  Old IP  : {sanitize_display_text(old_ip) or 'unknown'}"
+                            )
+                            print(
+                                f"  New IP  : {sanitize_display_text(new_ip) or 'unknown'}"
+                            )
                             print(f"  Elapsed : {format_duration(elapsed)}")
                             print(color("================================", "33"))
 
@@ -4294,7 +4677,7 @@ def run_interactive_menu(
                     logger.error("Failed: %s", exc)
                     print()
                     print(color("================================", "31"))
-                    print(color(f"  FAILED: {exc}", "1;31"))
+                    print(color(f"  FAILED: {sanitize_display_text(exc)}", "1;31"))
                     print(color("================================", "31"))
                 finally:
                     ticker.stop()
@@ -4318,10 +4701,13 @@ def run_interactive_menu(
                     print()
                     print(color("================================", "36"))
                     print(color("  Current Public IP", "1;36"))
-                    print(f"  Public IP : {old_ip}")
-                    print(f"  Source    : {source}")
+                    print(f"  Public IP : {sanitize_display_text(old_ip)}")
+                    print(f"  Source    : {sanitize_display_text(source)}")
                     if ping_res:
-                        print(f"  Latency   : {ping_res[1]:.1f} ms ({ping_res[0]})")
+                        print(
+                            f"  Latency   : {ping_res[1]:.1f} ms "
+                            f"({sanitize_display_text(ping_res[0])})"
+                        )
                     print(f"  Checked   : {ip_checked_at}")
                     print(f"  Last change: {changed_text}")
                     print(f"  Time on IP: {age_text}")
@@ -4331,7 +4717,12 @@ def run_interactive_menu(
                     logger.info("Checked public IP (%s): %s%s", source, old_ip, extra)
                 except Exception as exc:
                     logger.warning("Could not check public IP: %s", exc)
-                    print(color(f"  Could not check public IP: {exc}", "31"))
+                    print(
+                        color(
+                            f"  Could not check public IP: {sanitize_display_text(exc)}",
+                            "31",
+                        )
+                    )
                 show_ip_history(10, current_ip=old_ip)
                 action_elapsed = time.perf_counter() - action_started
                 print(color(f"  Done in {format_duration(action_elapsed)}", "2"))
@@ -4347,7 +4738,11 @@ def run_interactive_menu(
                     logger.error("Could not manage Wi-Fi access: %s", exc)
                     print()
                     print(color("================================", "31"))
-                    print(color(f"  FAILED: {exc}", "1;31"))
+                    print(
+                        color(
+                            f"  FAILED: {sanitize_display_text(exc)}", "1;31"
+                        )
+                    )
                     print(color("================================", "31"))
                 action_elapsed = time.perf_counter() - action_started
                 print(color(f"  Done in {format_duration(action_elapsed)}", "2"))
@@ -4379,7 +4774,11 @@ def run_interactive_menu(
                     logger.error("Could not load %s: %s", MENU_VIEW_LABELS[action], exc)
                     print()
                     print(color("================================", "31"))
-                    print(color(f"  FAILED: {exc}", "1;31"))
+                    print(
+                        color(
+                            f"  FAILED: {sanitize_display_text(exc)}", "1;31"
+                        )
+                    )
                     print(color("================================", "31"))
                 if action == "status" and not view_failed:
                     print("  Running dry-run login/token check...", flush=True)
@@ -4401,12 +4800,17 @@ def run_interactive_menu(
                         print()
                         print(color("================================", "36"))
                         print(color("  DRY RUN COMPLETE (no changes)", "1;36"))
-                        print(f"  Current IP : {old_ip or 'unknown'}")
+                        print(f"  Current IP : {sanitize_display_text(old_ip) or 'unknown'}")
                         print(f"  Elapsed    : {format_duration(dry_elapsed)}")
                         print(color("================================", "36"))
                     except Exception as exc:
                         logger.error("Dry run failed: %s", exc)
-                        print(color(f"  DRY RUN FAILED: {exc}", "31"))
+                        print(
+                            color(
+                                f"  DRY RUN FAILED: {sanitize_display_text(exc)}",
+                                "31",
+                            )
+                        )
                 action_elapsed = time.perf_counter() - action_started
                 print(color(f"  Done in {format_duration(action_elapsed)}", "2"))
                 wait_for_enter()
@@ -4552,9 +4956,10 @@ def main() -> int:
     )
 
     def main_error(message: str) -> None:
+        safe_message = sanitize_display_text(message)
         logger.error("%s", message)
         if interactive:
-            print(f"Error: {message}", file=sys.stderr)
+            print(f"Error: {safe_message}", file=sys.stderr)
 
     global CONFIGURED_CA_CERT
     ca_raw = args.ca_cert or resolve_setting(env_values, "ROUTER_CA_CERT", None)

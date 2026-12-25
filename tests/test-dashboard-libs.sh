@@ -369,6 +369,191 @@ check_eq "ui_prompt uses the default for an empty reply" "$prompt_out" "default"
 prompt_out=$(ui_prompt "Name" "" <<< "  value  " 2>/dev/null)
 check_eq "ui_prompt trims non-secret replies" "$prompt_out" "value"
 
+set +e
+interactive_fail_out=$(run_cmd_interactive bash -c 'printf child-failed; exit 7' 2>&1)
+interactive_fail_rc=$?
+interactive_ok_out=$(run_cmd_interactive bash -c 'printf child-ok; exit 0' 2>&1)
+interactive_ok_rc=$?
+set -e
+check_eq "run_cmd_interactive propagates a failure exit status" "$interactive_fail_rc" "7"
+check_eq "run_cmd_interactive returns 0 for success" "$interactive_ok_rc" "0"
+if [[ $interactive_fail_out == *"Failed with exit code 7"* \
+  && $interactive_fail_out != *"Finished successfully"* ]]; then
+  pass "run_cmd_interactive reports failure without success wording"
+else
+  fail "run_cmd_interactive reports failure without success wording (got: $interactive_fail_out)"
+fi
+if [[ $interactive_ok_out == *"Finished successfully"* ]]; then
+  pass "run_cmd_interactive reports success"
+else
+  fail "run_cmd_interactive reports success (got: $interactive_ok_out)"
+fi
+
+extract_dashboard_function() {
+  local fn=$1
+  awk -v fn="$fn" '
+    $0 ~ "^" fn "\\(\\) \\{" { in_fn=1 }
+    in_fn { print }
+    in_fn && /^}/ { exit }
+  ' "$REPO_ROOT/dashboard.sh"
+}
+
+printf '#!/usr/bin/env bash\nexit 7\n' > "$WORK/fail-verify.sh"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/ok-verify.sh"
+
+preview_failure_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_remote_vps_update_preview)"
+  DASHBOARD_NOTICE=""
+  pause_count=0
+  ui_begin_action() { :; }
+  ui_note() { :; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  remote_vps_build_update_preview_script() { printf 'preview'; }
+  remote_vps_exec_stream() { return 42; }
+  action_remote_vps_update_preview
+  printf 'pause=%s\nnotice=%s\n' "$pause_count" "$DASHBOARD_NOTICE"
+) || preview_failure_result="SUBSHELL_FAILED"
+if [[ $preview_failure_result == *"pause=1"* \
+  && $preview_failure_result == *"Action failed (exit code 42)"* ]]; then
+  pass "remote preview caller surfaces failure and pauses"
+else
+  fail "remote preview caller surfaces failure and pauses (got: $preview_failure_result)"
+fi
+
+verify_failure_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_remote_vps_verify)"
+  DASHBOARD_NOTICE=""
+  REMOTE_VPS_USER=root
+  REMOTE_VPS_HOST=vps.example.test
+  REMOTE_VPS_NEED_SCAN=0
+  pause_count=0
+  ui_begin_action() { :; }
+  ui_note() { :; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  remote_vps_build_verify_script() { printf 'verify'; }
+  remote_vps_exec_stream() { return 23; }
+  action_remote_vps_verify
+  printf 'scan=%s\npause=%s\nnotice=%s\n' \
+    "$REMOTE_VPS_NEED_SCAN" "$pause_count" "$DASHBOARD_NOTICE"
+) || verify_failure_result="SUBSHELL_FAILED"
+if [[ $verify_failure_result == *"scan=0"* \
+  && $verify_failure_result == *"pause=1"* \
+  && $verify_failure_result == *"Action failed (exit code 23)"* ]]; then
+  pass "remote verify caller surfaces failure without requesting success scan"
+else
+  fail "remote verify caller surfaces failure without requesting success scan (got: $verify_failure_result)"
+fi
+
+verify_success_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_remote_vps_verify)"
+  DASHBOARD_NOTICE=""
+  REMOTE_VPS_USER=root
+  REMOTE_VPS_HOST=vps.example.test
+  REMOTE_VPS_NEED_SCAN=0
+  pause_count=0
+  ui_begin_action() { :; }
+  ui_note() { :; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  remote_vps_build_verify_script() { printf 'verify'; }
+  remote_vps_exec_stream() { return 0; }
+  action_remote_vps_verify
+  printf 'scan=%s\npause=%s\nnotice=%s\n' \
+    "$REMOTE_VPS_NEED_SCAN" "$pause_count" "$DASHBOARD_NOTICE"
+) || verify_success_result="SUBSHELL_FAILED"
+if [[ $verify_success_result == *"scan=1"* \
+  && $verify_success_result == *"pause=1"* \
+  && $verify_success_result == *$'\nnotice=' ]]; then
+  pass "remote verify caller requests rescan after success"
+else
+  fail "remote verify caller requests rescan after success (got: $verify_success_result)"
+fi
+
+apply_failure_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_remote_vps_update_apply)"
+  DASHBOARD_NOTICE=""
+  REMOTE_VPS_USER=root
+  REMOTE_VPS_HOST=vps.example.test
+  REMOTE_VPS_PORT=22
+  REMOTE_VPS_NEED_SCAN=0
+  pause_count=0
+  ui_begin_action() { :; }
+  ui_note() { :; }
+  confirm_action() { return 0; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  remote_vps_build_update_script() { printf 'update'; }
+  remote_vps_exec_stream() { return 17; }
+  action_remote_vps_update_apply
+  printf 'scan=%s\npause=%s\nnotice=%s\n' \
+    "$REMOTE_VPS_NEED_SCAN" "$pause_count" "$DASHBOARD_NOTICE"
+) || apply_failure_result="SUBSHELL_FAILED"
+if [[ $apply_failure_result == *"scan=0"* \
+  && $apply_failure_result == *"pause=1"* \
+  && $apply_failure_result == *"Action failed (exit code 17)"* ]]; then
+  pass "remote update apply caller surfaces failure without marking success"
+else
+  fail "remote update apply caller surfaces failure without marking success (got: $apply_failure_result)"
+fi
+
+local_apply_failure_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_verify_fedora)"
+  DASHBOARD_NOTICE=""
+  FEDORA_VERIFY_SCRIPT="$WORK/fail-verify.sh"
+  NEED_RESCAN=0
+  pause_count=0
+  require_script() { return 0; }
+  ui_begin_action() { :; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  action_verify_fedora
+  printf 'rescan=%s\npause=%s\nnotice=%s\n' \
+    "$NEED_RESCAN" "$pause_count" "$DASHBOARD_NOTICE"
+) || local_apply_failure_result="SUBSHELL_FAILED"
+if [[ $local_apply_failure_result == *"rescan=0"* \
+  && $local_apply_failure_result == *"pause=1"* \
+  && $local_apply_failure_result == *"Action failed (exit code 7)"* ]]; then
+  pass "local verify caller surfaces failure without aborting or rescanning"
+else
+  fail "local verify caller surfaces failure without aborting or rescanning (got: $local_apply_failure_result)"
+fi
+
+local_apply_success_result=$(
+  set -e
+  eval "$(extract_dashboard_function finish_action_failure)"
+  eval "$(extract_dashboard_function run_dashboard_action)"
+  eval "$(extract_dashboard_function action_verify_fedora)"
+  DASHBOARD_NOTICE=""
+  FEDORA_VERIFY_SCRIPT="$WORK/ok-verify.sh"
+  NEED_RESCAN=0
+  pause_count=0
+  require_script() { return 0; }
+  ui_begin_action() { :; }
+  pause_return() { pause_count=$((pause_count + 1)); }
+  action_verify_fedora
+  printf 'rescan=%s\npause=%s\nnotice=%s\n' \
+    "$NEED_RESCAN" "$pause_count" "$DASHBOARD_NOTICE"
+) || local_apply_success_result="SUBSHELL_FAILED"
+if [[ $local_apply_success_result == *"rescan=1"* \
+  && $local_apply_success_result == *"pause=1"* \
+  && $local_apply_success_result == *$'\nnotice=' ]]; then
+  pass "local verify caller rescans after success"
+else
+  fail "local verify caller rescans after success (got: $local_apply_success_result)"
+fi
+
 # ---------------------------------------------------------------------------
 section "compact header and router removal"
 
@@ -532,6 +717,17 @@ else
   fail "remote verify script runs the snapshot as hunter"
 fi
 
+verify_note_block=$(sed -n '/^action_remote_vps_verify()/,/^}/p' "$REPO_ROOT/dashboard.sh")
+if [[ $verify_note_block == *"No system configuration is changed"* \
+  && $verify_note_block == *"verification report/log is saved"* \
+  && $verify_note_block != *"No files are changed"* ]] \
+  && grep -q 'Verify VPS toolset|Check the saved VPS installer and save a verification report/log' \
+    "$REPO_ROOT/dashboard.sh"; then
+  pass "remote verify note/menu distinguishes saved report from system config"
+else
+  fail "remote verify note/menu distinguishes saved report from system config"
+fi
+
 update_script=$(remote_vps_build_update_script)
 preview_script=$(remote_vps_build_update_preview_script)
 if printf '%s\n' "$update_script" | bash -n && printf '%s\n' "$preview_script" | bash -n; then
@@ -540,11 +736,141 @@ else
   fail "remote update and preview scripts have valid shell syntax"
 fi
 if [[ $update_script == *"apt-get update"* && $update_script == *"apt-get -y upgrade"* \
-  && $preview_script == *"[dry-run] apt-get update"* \
-  && $preview_script == *"[dry-run] apt-get -y upgrade"* ]]; then
+  && $preview_script != *"[dry-run]"* ]] \
+  && [[ $preview_script == *"apt-get -s upgrade"* ]]; then
   pass "remote update/preview scripts use the expected apt commands"
 else
   fail "remote update/preview scripts use the expected apt commands"
+fi
+
+apt_stub_dir="$WORK/apt-stub"
+mkdir -p "$apt_stub_dir"
+cat > "$apt_stub_dir/apt-get" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" -s "* || " $* " == *" --simulate "* ]]; then
+  printf 'APT_SIM %s\n' "$*" >> "$APT_STUB_LOG"
+  case ${APT_SIM_MODE:-upgrades} in
+    fail)
+      printf 'E: simulated apt simulation failure\n' >&2
+      exit 100
+      ;;
+    empty)
+      printf 'Reading package lists...\nBuilding dependency tree...\n0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n'
+      ;;
+    *)
+      cat <<'OUT'
+NOTE: This is only a simulation!
+Reading package lists...
+Building dependency tree...
+Inst openssl [3.0.13-0ubuntu3.2] (3.0.13-0ubuntu3.4 Ubuntu:24.04/noble-updates [amd64])
+Inst curl [8.5.0-2ubuntu10.5] (8.5.0-2ubuntu10.6 Ubuntu:24.04/noble-updates [amd64])
+Conf openssl (3.0.13-0ubuntu3.4 Ubuntu:24.04/noble-updates [amd64])
+Summary:
+  Upgrading: 2, Installing: 0, Removing: 0, Not Upgrading: 0
+OUT
+      ;;
+  esac
+  exit 0
+fi
+printf 'APT %s\n' "$*" >> "$APT_STUB_LOG"
+EOF
+chmod 0755 "$apt_stub_dir/apt-get"
+
+check_remote_os_compat() {
+  local label=$1 id=$2 id_like=$3 want_compat=$4
+  local release="$WORK/os-${label}.release"
+  local preview_file="$WORK/preview-${label}.sh"
+  local update_file="$WORK/update-${label}.sh"
+  local preview_log="$WORK/apt-preview-${label}.log"
+  local update_log="$WORK/apt-update-${label}.log"
+  local preview_out update_out preview_rc=0 update_rc=0
+
+  printf 'ID=%s\nID_LIKE="%s"\nPRETTY_NAME="%s"\n' \
+    "$id" "$id_like" "$label" > "$release"
+  REMOTE_VPS_OS_ID=$id
+  REMOTE_VPS_OS_ID_LIKE=$id_like
+  REMOTE_VPS_OS_PRETTY=$label
+  remote_vps_set_compat
+  if (( want_compat )); then
+    check_eq "$label: compatibility detects Debian/Ubuntu derivative" \
+      "$REMOTE_VPS_COMPAT_OK/$REMOTE_VPS_COMPAT_TEXT" "1/Debian/Ubuntu"
+  else
+    check_eq "$label: compatibility rejects unsupported OS" \
+      "$REMOTE_VPS_COMPAT_OK/$REMOTE_VPS_COMPAT_TEXT" "0/$label · actions unavailable"
+  fi
+
+  sed "s|/etc/os-release|$release|g" <<<"$preview_script" > "$preview_file"
+  sed "s|/etc/os-release|$release|g" <<<"$update_script" > "$update_file"
+  : > "$preview_log"
+  : > "$update_log"
+  preview_out=$(APT_STUB_LOG="$preview_log" PATH="$apt_stub_dir:$PATH" \
+    bash "$preview_file" 2>&1) || preview_rc=$?
+  update_out=$(APT_STUB_LOG="$update_log" PATH="$apt_stub_dir:$PATH" \
+    bash "$update_file" 2>&1) || update_rc=$?
+
+  if (( want_compat )); then
+    if (( preview_rc == 0 && update_rc == 0 )) \
+      && [[ $preview_out == *"openssl"* \
+        && $preview_out == *"3.0.13-0ubuntu3.4"* \
+        && $preview_out == *"curl"* \
+        && $preview_out == *"no changes were made"* \
+        && $preview_out != *"[dry-run] apt-get"* \
+        && $preview_out != *"Conf openssl"* \
+        && $update_out == *"VPS updates finished."* ]] \
+      && grep -qx 'APT_SIM -s upgrade' "$preview_log" \
+      && ! grep -q '^APT ' "$preview_log" \
+      && ! grep -q '^APT_SIM ' "$update_log" \
+      && grep -qx 'APT update' "$update_log" \
+      && grep -q '^APT -y upgrade ' "$update_log"; then
+      pass "$label: preview lists simulated upgrades read-only and update accepts derivative"
+    else
+      fail "$label: preview lists simulated upgrades read-only and update accepts derivative (preview rc=$preview_rc update rc=$update_rc preview=$preview_out preview_log=$(cat "$preview_log") update=$update_out update_log=$(cat "$update_log"))"
+    fi
+  else
+    if (( preview_rc != 0 && update_rc != 0 )) \
+      && [[ $preview_out == *"which is not supported here"* \
+        && $update_out == *"which is not supported here"* ]] \
+      && [[ ! -s $preview_log && ! -s $update_log ]]; then
+      pass "$label: preview/update reject the same unsupported OS as compatibility"
+    else
+      fail "$label: preview/update reject the same unsupported OS as compatibility (preview rc=$preview_rc update rc=$update_rc preview=$preview_out update=$update_out)"
+    fi
+  fi
+}
+
+check_remote_os_compat debian debian "" 1
+check_remote_os_compat ubuntu ubuntu "" 1
+check_remote_os_compat mint linuxmint "ubuntu debian" 1
+check_remote_os_compat pop pop "ubuntu debian" 1
+check_remote_os_compat kali kali "debian" 1
+check_remote_os_compat fedora fedora "rhel centos" 0
+check_remote_os_compat arch arch "" 0
+
+debian_preview="$WORK/preview-debian.sh"
+sim_log="$WORK/apt-sim-status.log"
+empty_out=$(APT_STUB_LOG="$sim_log" APT_SIM_MODE=empty PATH="$apt_stub_dir:$PATH" \
+  bash "$debian_preview" 2>&1)
+if [[ $empty_out == *"No package upgrades are pending"* \
+  && $empty_out == *"no changes were made"* ]]; then
+  pass "remote update preview reports when no upgrades are pending"
+else
+  fail "remote update preview reports when no upgrades are pending (got: $empty_out)"
+fi
+
+fail_log="$WORK/apt-sim-fail.log"
+set +e
+fail_out=$(APT_STUB_LOG="$fail_log" APT_SIM_MODE=fail PATH="$apt_stub_dir:$PATH" \
+  bash "$debian_preview" 2>&1)
+fail_rc=$?
+set -e
+if (( fail_rc == 100 )) \
+  && [[ $fail_out == *"could not check available upgrades"* \
+    && $fail_out == *"simulated apt simulation failure"* \
+    && $fail_out != *"Preview complete"* ]] \
+  && ! grep -q '^APT ' "$fail_log"; then
+  pass "remote update preview fails closed when apt simulation fails"
+else
+  fail "remote update preview fails closed when apt simulation fails (rc=$fail_rc out=$fail_out log=$(cat "$fail_log"))"
 fi
 
 REMOTE_VPS_HOST=vps.example.test

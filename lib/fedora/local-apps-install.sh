@@ -51,6 +51,23 @@ need_first_word() {
     printf '%s\n' "$val"
 }
 
+local_apps_shell_quote() {
+    local value=$1
+    printf "'%s'" "${value//\'/\'\\\'\'}"
+}
+
+local_apps_json_quote() {
+    local value=$1
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\b'/\\b}
+    value=${value//$'\f'/\\f}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    printf '"%s"' "$value"
+}
+
 fetch_verified() {
     # fetch_verified <url> <sha256> <dest> <label>
     local url=$1 sha=$2 dest=$3 label=$4
@@ -490,7 +507,7 @@ install_gnome_gtk4_theme_switcher() {
     fetch_verified "$script_url" "$script_sha" "$script_cache" "GNOME GTK4 Theme Switcher script"
     fetch_verified "$desktop_url" "$desktop_sha" "$desktop_cache" "GNOME GTK4 Theme Switcher desktop"
     install_user_from_stdin "$script_dest" 0755 < "$script_cache"
-    install_user_from_stdin "$desktop_dest" 0755 < "$desktop_cache"
+    install_user_from_stdin "$desktop_dest" 0644 < "$desktop_cache"
     ok "Installed GNOME GTK4 Theme Switcher ${version}"
 }
 
@@ -667,6 +684,8 @@ install_t3_config() {
     local version service appimage desktop bins t3_cli_bin t3_desktop_bin
     local -a t3_bins=()
     local runtime_dir t3_bin desktop_path service_path wants_dir
+    local t3_bin_quoted t3_desktop_home t3_desktop_home_quoted
+    local t3_appimage t3_appimage_quoted
     version=$(need_val t3-code version)
     service=$(need_val t3-code service)
     appimage=$(need_first_word t3-code appimages)
@@ -682,13 +701,18 @@ install_t3_config() {
     desktop_path="$TARGET_HOME/.local/share/applications/$desktop"
     service_path="$TARGET_HOME/.config/systemd/user/$service"
     wants_dir="$TARGET_HOME/.config/systemd/user/default.target.wants"
+    t3_desktop_home="$TARGET_HOME/.t3-desktop"
+    t3_appimage="$TARGET_HOME/Applications/$appimage"
+    t3_bin_quoted=$(local_apps_shell_quote "$t3_bin")
+    t3_desktop_home_quoted=$(local_apps_shell_quote "$t3_desktop_home")
+    t3_appimage_quoted=$(local_apps_shell_quote "$t3_appimage")
 
     install_user_content_string "$TARGET_HOME/.local/bin/$t3_cli_bin" 0755 \
-        "$(printf '#!/bin/sh\nexec '\''%s'\'' "$@"\n' "$t3_bin")" \
+        "$(printf '#!/bin/sh\nexec %s "$@"\n' "$t3_bin_quoted")" \
         "T3 Code CLI wrapper"
     install_user_content_string "$TARGET_HOME/.local/bin/$t3_desktop_bin" 0755 \
-        "$(printf '#!/bin/sh\n# Launch T3 Code desktop app with its own T3 home so the background service can keep ~/.t3.\nexport T3CODE_HOME="${T3CODE_HOME:-%s/.t3-desktop}"\nexec %s/Applications/%s "$@"\n' \
-            "$TARGET_HOME" "$TARGET_HOME" "$appimage")" \
+        "$(printf '#!/bin/sh\n# Launch T3 Code desktop app with its own T3 home so the background service can keep ~/.t3.\nif [ -z "${T3CODE_HOME:-}" ]; then\n    T3CODE_HOME=%s\nfi\nexport T3CODE_HOME\nexec %s "$@"\n' \
+            "$t3_desktop_home_quoted" "$t3_appimage_quoted")" \
         "T3 Code desktop wrapper"
     install_user_content "$desktop_path" 0644 "T3 Code desktop entry" < <(t3_desktop_body "$t3_desktop_bin")
     install_user_content "$service_path" 0644 "T3 Code user service" < <(t3_service_body "$version")
@@ -732,8 +756,10 @@ codex_installed() {
     [[ -f $release_dir/codex-package.json && ! -L $release_dir/codex-package.json ]] || return 1
     [[ -x $release_dir/bin/codex && ! -L $release_dir/bin/codex ]] || return 1
     sha256_matches "$release_dir/bin/codex" "$binary_sha" || return 1
-    [[ -x $release_dir/bin/codex-code-mode-host && -x $release_dir/bin/codex-exec-server ]] || return 1
-    [[ -x $release_dir/codex-path/rg && -x $release_dir/codex-resources/bwrap ]] || return 1
+    local f
+    for f in bin/codex-code-mode-host bin/codex-exec-server codex-path/rg codex-resources/bwrap; do
+        [[ -f $release_dir/$f && -x $release_dir/$f && ! -L $release_dir/$f ]] || return 1
+    done
     [[ -L $release_dir/codex && $(readlink "$release_dir/codex" 2>/dev/null || true) == "bin/codex" ]] || return 1
     [[ -L $current && $(readlink "$current" 2>/dev/null || true) == "$release_dir" ]] || return 1
     [[ -L $visible && $(readlink "$visible" 2>/dev/null || true) == "$standalone/current/bin/codex" ]] || return 1
@@ -768,30 +794,62 @@ install_codex() {
     fetch_verified "$url" "$sha" "$archive" "Codex CLI ${version}"
     assert_safe_archive "$archive" tar
 
+    local -a required_entries=(
+        codex-package.json bin/codex bin/codex-code-mode-host
+        bin/codex-exec-server codex-path/rg codex-resources/bwrap
+    )
+    local entries f
+    entries=$(tar -tzf "$archive") || die "Could not list Codex CLI archive: $archive"
+    for f in "${required_entries[@]}"; do
+        if ! grep -Fxq -- "$f" <<< "$entries" \
+            && ! grep -Fxq -- "./$f" <<< "$entries"; then
+            die "Codex CLI archive missing $f"
+        fi
+    done
+
     ensure_owned_dir "$standalone" "$standalone/releases"
     stage="$standalone/.staging.${release_name}.$$"
     run_as_user rm -rf -- "$stage"
     ensure_owned_dir "$stage"
-    run_as_user tar xzf "$archive" -C "$stage"
-    [[ -f $stage/codex-package.json && -f $stage/bin/codex ]] \
-        || die "Codex CLI archive layout is incomplete"
-    sha256_matches "$stage/bin/codex" "$binary_sha" || die "Codex CLI binary sha256 mismatch"
-    local f
-    for f in bin/codex bin/codex-code-mode-host codex-path/rg; do
-        [[ -f $stage/$f ]] || die "Codex CLI archive missing $f"
-        run_as_user chmod 0755 "$stage/$f"
+    if ! run_as_user_try tar xzf "$archive" -C "$stage"; then
+        run_as_user rm -rf -- "$stage"
+        die "Codex CLI archive extraction failed"
+    fi
+    local invalid=""
+    for f in "${required_entries[@]}"; do
+        if [[ ! -f $stage/$f || -L $stage/$f ]]; then
+            invalid=$f
+            break
+        fi
     done
-    if [[ -f $stage/codex-resources/bwrap ]]; then
-        run_as_user chmod 0755 "$stage/codex-resources/bwrap"
+    if [[ -n $invalid ]]; then
+        run_as_user rm -rf -- "$stage"
+        die "Codex CLI archive layout is incomplete (missing $invalid)"
     fi
-    if [[ -f $stage/bin/codex-exec-server ]]; then
-        run_as_user chmod 0755 "$stage/bin/codex-exec-server"
+    if ! sha256_matches "$stage/bin/codex" "$binary_sha"; then
+        run_as_user rm -rf -- "$stage"
+        die "Codex CLI binary sha256 mismatch"
     fi
-    run_as_user ln -sf bin/codex "$stage/codex"
+    for f in bin/codex bin/codex-code-mode-host bin/codex-exec-server codex-path/rg codex-resources/bwrap; do
+        if ! run_as_user_try chmod 0755 "$stage/$f"; then
+            run_as_user rm -rf -- "$stage"
+            die "Could not mark Codex CLI component executable: $f"
+        fi
+    done
+    if ! run_as_user_try ln -sf bin/codex "$stage/codex"; then
+        run_as_user rm -rf -- "$stage"
+        die "Could not create Codex CLI release symlink"
+    fi
 
     [[ ! -L $release_dir ]] || die "Refusing symlinked release dir: $release_dir"
-    run_as_user rm -rf -- "$release_dir"
-    run_as_user mv "$stage" "$release_dir"
+    if ! run_as_user_try rm -rf -- "$release_dir"; then
+        run_as_user rm -rf -- "$stage"
+        die "Could not replace Codex CLI release dir: $release_dir"
+    fi
+    if ! run_as_user_try mv "$stage" "$release_dir"; then
+        run_as_user rm -rf -- "$stage"
+        die "Could not move Codex CLI release into place: $release_dir"
+    fi
     ensure_user_symlink "$current" "$release_dir" "Codex current release"
     ensure_user_symlink "$visible" "$standalone/current/bin/codex" "Codex launcher"
     ok "Installed Codex CLI ${version} to $release_dir"
@@ -849,6 +907,8 @@ EOF
 
 pi_managed_json_body() {
     local entrypoint=${1:-$TARGET_HOME/.local/bin/pi}
+    local entrypoint_json
+    entrypoint_json=$(local_apps_json_quote "$entrypoint")
     cat <<EOF
 {
   "kind": "pi-managed-install",
@@ -856,7 +916,7 @@ pi_managed_json_body() {
   "layout": "releases-v1",
   "entrypoint": {
     "type": "symlink",
-    "path": "$entrypoint"
+    "path": $entrypoint_json
   }
 }
 EOF

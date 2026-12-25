@@ -22,5 +22,8 @@ hl.on("hyprland.start", function()
     -- Secret Service is provided by oo7 (Fedora 45) / DMS; legacy
     -- gnome-keyring-daemon autostart is not needed.
     -- hl.exec_cmd("hyprsunset --temperature 4500")
-    hl.exec_cmd("playerctld daemon") 
+
+    -- DMS reads MPRIS players directly. Do not launch playerctld (or
+    -- mpris-proxy) here: an MPRIS proxy registers as another player and DMS
+    -- shows duplicate media cards for every active app.
 end)

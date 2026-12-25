@@ -276,7 +276,10 @@ orch_stage_command_preview() {
             ;;
         kvm)    cmd='scripts/fedora/04-kvm.sh' ;;
         system) cmd='scripts/fedora/05-system.sh' ;;
-        shell)  cmd='scripts/fedora/10-zsh.sh' ;;
+        shell)
+            cmd='scripts/fedora/10-zsh.sh'
+            if (( ORCH_FORCE_DOTFILES )); then cmd+=' --force-dotfiles'; fi
+            ;;
         pentest) cmd='scripts/fedora/08-pentest.sh --all' ;;
         appearance) cmd='scripts/fedora/09-gnome-appearance.sh' ;;
         clipboard) cmd='scripts/fedora/11-clipboard.sh' ;;
@@ -341,7 +344,14 @@ orch_apply_extra_flags() {
         ORCH_SELECTED[lms]=1
     fi
     if (( ORCH_OPT_PENTEST )); then ORCH_SELECTED[pentest]=1; fi
-    if (( ORCH_OPT_APPEARANCE )); then ORCH_SELECTED[appearance]=1; fi
+    if (( ORCH_OPT_NVIDIA )); then ORCH_SELECTED[nvidia]=1; fi
+    if (( ORCH_OPT_APPEARANCE )); then
+        if (( ! ${ORCH_SELECTED[verify_gnome]:-0} )); then
+            die "--appearance requires a GNOME desktop path (use --gnome or --both; it is not available for --hyprland only)."
+            return 1
+        fi
+        ORCH_SELECTED[appearance]=1
+    fi
     if (( ORCH_OPT_LOCAL_APPS )); then ORCH_SELECTED[local_apps]=1; fi
     if (( ORCH_OPT_SPICETIFY )); then
         ORCH_SELECTED[repos]=1
@@ -367,7 +377,6 @@ orch_apply_preset_hyprland() {
     orch_reset_selection
     ORCH_SELECTED[repos]=1
     ORCH_SELECTED[shell]=1
-    if (( ORCH_OPT_NVIDIA )); then ORCH_SELECTED[nvidia]=1; fi
     ORCH_SELECTED[hyprland]=1
     if (( ORCH_DOTFILES_DEFAULT )); then ORCH_SELECTED[dotfiles]=1; fi
     ORCH_SELECTED[verify_hyprland]=1
@@ -377,7 +386,6 @@ orch_apply_preset_hyprland() {
 orch_apply_preset_both() {
     orch_apply_preset_gnome
     ORCH_SELECTED[hyprland]=1
-    if (( ORCH_OPT_NVIDIA )); then ORCH_SELECTED[nvidia]=1; fi
     if (( ORCH_DOTFILES_DEFAULT )); then ORCH_SELECTED[dotfiles]=1; fi
     ORCH_SELECTED[verify_hyprland]=1
     orch_apply_extra_flags
@@ -558,8 +566,8 @@ orch_confirm_yes_no() {
     reply=${reply,,}
     reply=${reply//[[:space:]]/}
     case $reply in
-        ""|y|yes) [[ $default == yes ]] ;;
-        n|no) [[ $default == no ]] ;;
+        "") [[ $default == yes ]] ;;
+        y|yes) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -905,6 +913,7 @@ orch_run_stage() {
             bash "$SCRIPTS_DIR/05-system.sh" "${args[@]}"
             ;;
         shell)
+            if (( ORCH_FORCE_DOTFILES )); then args+=(--force-dotfiles); fi
             bash "$SCRIPTS_DIR/10-zsh.sh" "${args[@]}"
             ;;
         pentest)
@@ -1025,6 +1034,10 @@ orch_execute_plan() {
                     q|quit)
                         printf '   Stopped by user before: %s\n' "$(orch_stage_title "$id")"
                         ORCH_SKIPPED+=("$id")
+                        local rest
+                        for ((rest = idx; rest < total; rest++)); do
+                            ORCH_SKIPPED+=("${ORCH_PLAN[$rest]}")
+                        done
                         stop=1
                         break
                         ;;

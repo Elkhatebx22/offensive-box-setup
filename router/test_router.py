@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import stat
 import sys
 import tempfile
@@ -802,6 +803,238 @@ class StatusParsingTests(unittest.TestCase):
         json.dumps(data)
 
 
+def assert_no_terminal_controls(testcase: unittest.TestCase, text: str) -> None:
+    testcase.assertNotIn("\x1b", text)
+    testcase.assertNotIn("\x07", text)
+    testcase.assertNotIn("\x85", text)
+    testcase.assertIsNone(
+        re.search(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", text),
+        f"raw terminal control found in: {text!r}",
+    )
+
+
+BAD_ROUTER_TEXT = (
+    "\x1b[31mMálaga\x1b[0m"
+    "\x1b]0;owned-title\x07"
+    "\x1b]8;;https://evil.invalid\x1b\\Link\x1b]8;;\x1b\\"
+    "\n\t测试\x07\x85\x00"
+)
+CLEAN_ROUTER_TEXT = "MálagaLink 测试"
+
+
+class RouterDisplaySanitizationTests(unittest.TestCase):
+    def test_display_sanitizer_strips_escape_sequences_and_controls(self) -> None:
+        self.assertEqual(
+            router.sanitize_display_text(
+                "\x1b[31mRed\x1b[0m "
+                "\x1b]0;title\x07"
+                "\x1b]8;;https://evil.invalid\x1b\\Link\x1b]8;;\x1b\\"
+                "\x00\x07\n\tCafé\x9b2J\u0085测试 \x7f\x80"
+            ),
+            "Red Link Café 测试",
+        )
+        self.assertEqual(router.sanitize_display_text(BAD_ROUTER_TEXT), CLEAN_ROUTER_TEXT)
+        self.assertEqual(router.sanitize_display_text(None), "")
+        self.assertEqual(router.sanitize_display_text("  普通  café  "), "普通 café")
+
+    def test_ellipsize_sanitizes_before_measuring_width(self) -> None:
+        self.assertEqual(
+            router.ellipsize("\x1b[31mabcdefghij\x1b[0m", 8),
+            "abcdefg…",
+        )
+        self.assertEqual(
+            router.ellipsize("\x1b]0;title\x07" + "é" * 10, 6),
+            "ééééé…",
+        )
+
+    def test_all_text_reports_strip_router_terminal_injection(self) -> None:
+        devices = [
+            {
+                "hostname": BAD_ROUTER_TEXT,
+                "ip": "192.168.100.2\n",
+                "mac": "aa:bb:cc:dd:ee:ff\x1b[31m",
+                "connection": "WIFI",
+                "interface": BAD_ROUTER_TEXT,
+                "status": "\x1b[32mOnline\x1b[0m",
+                "rssi_dbm": "\x1b[31m-41\x1b[0m",
+                "rate_mbps": "390\n",
+                "connected": BAD_ROUTER_TEXT,
+            }
+        ]
+        error = f"fetch failed: {BAD_ROUTER_TEXT}"
+        radio = {
+            "domain": "InternetGatewayDevice.LANDevice.1.WLANConfiguration.5",
+            "band": BAD_ROUTER_TEXT,
+            "enabled": True,
+            "channel": "\x1b[31m36\x1b[0m",
+            "standard": BAD_ROUTER_TEXT,
+            "security": BAD_ROUTER_TEXT,
+            "hidden_ssid": True,
+            "wmm": True,
+            "auto_channel": True,
+            "max_clients": BAD_ROUTER_TEXT,
+            "transmit_power": BAD_ROUTER_TEXT,
+        }
+        status_report = {
+            "device": {
+                "model": "\x1b[31mHG8145V5\x1b[0m",
+                "hardware": BAD_ROUTER_TEXT,
+                "software": BAD_ROUTER_TEXT,
+                "uptime": BAD_ROUTER_TEXT,
+                "cpu": BAD_ROUTER_TEXT,
+                "memory": BAD_ROUTER_TEXT,
+            },
+            "pon": {"status": BAD_ROUTER_TEXT, "ont_id": BAD_ROUTER_TEXT},
+            "wan": {
+                "pppoe": [
+                    {
+                        "domain": BAD_ROUTER_TEXT,
+                        "status": BAD_ROUTER_TEXT,
+                        "ip": BAD_ROUTER_TEXT,
+                        "gateway": BAD_ROUTER_TEXT,
+                        "dns": BAD_ROUTER_TEXT,
+                        "uptime": BAD_ROUTER_TEXT,
+                        "ac": BAD_ROUTER_TEXT,
+                        "trigger": BAD_ROUTER_TEXT,
+                        "error": BAD_ROUTER_TEXT,
+                    }
+                ],
+                "ip": [
+                    {
+                        "domain": BAD_ROUTER_TEXT,
+                        "status": BAD_ROUTER_TEXT,
+                        "ip": BAD_ROUTER_TEXT,
+                    }
+                ],
+            },
+            "optical": {
+                "link": BAD_ROUTER_TEXT,
+                "rx_power_dbm": BAD_ROUTER_TEXT,
+                "tx_power_dbm": BAD_ROUTER_TEXT,
+                "los": BAD_ROUTER_TEXT,
+                "temperature_c": BAD_ROUTER_TEXT,
+                "voltage_mv": BAD_ROUTER_TEXT,
+                "bias_ma": BAD_ROUTER_TEXT,
+            },
+            "wifi": [radio],
+            "devices": devices,
+            "dhcp_static": [
+                {
+                    "ip": BAD_ROUTER_TEXT,
+                    "mac": BAD_ROUTER_TEXT,
+                    "enabled": True,
+                }
+            ],
+            "errors": [error],
+        }
+        filter_report = {
+            "filter": {
+                "available": True,
+                "enabled": True,
+                "policy": "whitelist",
+                "rules": [
+                    {
+                        "domain": "InternetGatewayDevice.X_HW_Security.WLANMacFilter.1",
+                        "ssid": BAD_ROUTER_TEXT,
+                        "mac": BAD_ROUTER_TEXT,
+                        "device_name": BAD_ROUTER_TEXT,
+                    }
+                ],
+            },
+            "wifi": [radio],
+            "devices": devices,
+            "errors": [error],
+        }
+        rendered = {
+            "device_lines": "\n".join(router.format_device_lines(devices)),
+            "status": router.format_status_dashboard(status_report),
+            "devices": router.format_devices_report(
+                {"devices": devices, "online": 1, "errors": [error]}
+            ),
+            "wifi": router.format_wifi_report(
+                {"wifi": [radio], "clients": devices, "errors": [error]}
+            ),
+            "mac_filter": router.format_mac_filter_report(filter_report),
+            "management": "\n".join(
+                router.format_management_screen(filter_report, error)
+            ),
+        }
+        for label, text in rendered.items():
+            with self.subTest(label=label):
+                assert_no_terminal_controls(self, text)
+                self.assertNotIn("owned-title", text)
+                self.assertNotIn("evil.invalid", text)
+                self.assertIn("Málaga", text)
+                self.assertIn("测试", text)
+        self.assertIn("Model    : HG8145V5", rendered["status"])
+        self.assertNotIn("(unsupported)", rendered["status"])
+
+    def test_discover_pppoe_wan_sanitizes_logged_router_status(self) -> None:
+        domain = "InternetGatewayDevice.WANDevice.1.WANConnectionDevice.1.WANPPPConnection.1"
+        html = (
+            f'new WanPPPDynamic("{domain}", '
+            f'"Connected{BAD_ROUTER_TEXT}");\n'
+        )
+        opener = FakeOpener(FakeResponse(body=html))
+        with self.assertLogs(router.logger, level="INFO") as logs:
+            found = router.discover_pppoe_wan(opener, "https://192.168.100.1")
+        self.assertEqual(found, domain)
+        rendered = "\n".join(logs.output)
+        assert_no_terminal_controls(self, rendered)
+        self.assertNotIn("owned-title", rendered)
+        self.assertNotIn("evil.invalid", rendered)
+        self.assertIn("Málaga", rendered)
+        self.assertIn("测试", rendered)
+
+    def test_json_output_sanitizes_router_fields_without_mutating_payload(self) -> None:
+        report = {
+            "devices": [
+                {
+                    "hostname": BAD_ROUTER_TEXT,
+                    "ip": "192.168.100.2",
+                    "mac": "aa:bb:cc:dd:ee:ff",
+                    "connection": "WIFI",
+                    "interface": BAD_ROUTER_TEXT,
+                    "status": "Online",
+                }
+            ],
+            "online": 1,
+            "errors": [f"boom: {BAD_ROUTER_TEXT}"],
+        }
+        out = io.StringIO()
+        with mock.patch.object(router, "build_opener", return_value=(object(), object())), \
+                mock.patch.object(router, "login"), \
+                mock.patch.object(router, "verify_session_model"), \
+                mock.patch.object(router, "logout"), \
+                mock.patch.object(router, "collect_devices_report", return_value=report), \
+                contextlib.redirect_stdout(out):
+            result = router.show_connected_devices(
+                "https://192.168.100.1", "admin", "pw", as_json=True
+            )
+        rendered = out.getvalue()
+        self.assertNotIn("\x1b", rendered)
+        self.assertNotIn("\x07", rendered)
+        self.assertNotIn("\x85", rendered)
+        self.assertNotIn("owned-title", rendered)
+        self.assertNotIn("evil.invalid", rendered)
+        parsed = json.loads(rendered)
+        self.assertEqual(parsed["devices"][0]["hostname"], CLEAN_ROUTER_TEXT)
+        self.assertIn(CLEAN_ROUTER_TEXT, parsed["errors"][0])
+        self.assertEqual(result["devices"][0]["hostname"], BAD_ROUTER_TEXT)
+
+    def test_notify_sanitizes_title_and_message(self) -> None:
+        with mock.patch.object(
+            router.shutil, "which", return_value="/usr/bin/notify-send"
+        ), mock.patch.object(router.subprocess, "Popen") as popen_mock:
+            router.notify(BAD_ROUTER_TEXT, f"IP: {BAD_ROUTER_TEXT}")
+        args = popen_mock.call_args.args[0]
+        self.assertEqual(args[0], "notify-send")
+        self.assertIn("Málaga", args[1])
+        self.assertIn("Málaga", args[2])
+        assert_no_terminal_controls(self, args[1])
+        assert_no_terminal_controls(self, args[2])
+
+
 class LogoutAndLockoutTests(unittest.TestCase):
     def test_logout_uses_csrf_token_and_handles_failures(self) -> None:
         opener = RecordingOpener(
@@ -1417,6 +1650,22 @@ class InteractiveMenuTests(StateDirTestCase):
         history_mock.assert_called_once_with(10, current_ip="203.0.113.55")
         self.assertIn("Public IP : 203.0.113.55", output)
 
+    def test_menu_view_failure_sanitizes_router_error_text(self) -> None:
+        with mock.patch.object(
+            router, "show_router_status", side_effect=RuntimeError(BAD_ROUTER_TEXT)
+        ), mock.patch.object(router, "run_attempts") as attempts_mock, \
+                self.assertLogs(router.logger, level="ERROR") as logs:
+            rc, output = self._run_menu(["3", "0"])
+        attempts_mock.assert_not_called()
+        self.assertEqual(rc, 0)
+        rendered_logs = "\n".join(logs.output)
+        assert_no_terminal_controls(self, output)
+        assert_no_terminal_controls(self, rendered_logs)
+        self.assertIn("Málaga", output)
+        self.assertIn("Málaga", rendered_logs)
+        self.assertNotIn("owned-title", output)
+        self.assertNotIn("evil.invalid", rendered_logs)
+
     def test_menu_view_failure_is_visible(self) -> None:
         with mock.patch.object(router, "show_router_status", side_effect=RuntimeError("boom")), \
                 mock.patch.object(router, "run_attempts") as attempts_mock, \
@@ -1547,6 +1796,143 @@ class SessionAndRecoveryTests(unittest.TestCase):
                 router.re_enable_wan(
                     object(), object(), "https://192.168.100.1", "admin", "pw", "WANPPPConnection.1"
                 )
+
+
+    def test_reconnect_wan_success_cycles_enable_flag(self) -> None:
+        opener, jar = object(), object()
+        with mock.patch.object(router, "set_wan_enable") as set_mock, \
+                mock.patch.object(router, "re_enable_wan") as reenable_mock, \
+                mock.patch.object(router.time, "sleep") as sleep_mock:
+            router.reconnect_wan(
+                opener,
+                jar,
+                "https://192.168.100.1",
+                "admin",
+                "pw",
+                "WANPPPConnection.1",
+            )
+        set_mock.assert_called_once_with(
+            opener, "https://192.168.100.1", "WANPPPConnection.1", enabled=False
+        )
+        reenable_mock.assert_called_once_with(
+            opener,
+            jar,
+            "https://192.168.100.1",
+            "admin",
+            "pw",
+            "WANPPPConnection.1",
+        )
+        sleep_mock.assert_called_once_with(2)
+
+    def test_reconnect_wan_recovers_when_initial_disable_fails(self) -> None:
+        calls: list[bool] = []
+
+        def fake_set(
+            opener: object, base: str, domain: str, enabled: bool
+        ) -> None:
+            calls.append(enabled)
+            if not enabled:
+                raise RuntimeError("initial disable failed")
+
+        with mock.patch.object(router, "set_wan_enable", side_effect=fake_set), \
+                mock.patch.object(router.time, "sleep"), \
+                self.assertLogs(router.logger, level="WARNING") as logs:
+            router.reconnect_wan(
+                object(),
+                object(),
+                "https://192.168.100.1",
+                "admin",
+                "pw",
+                "WANPPPConnection.1",
+            )
+        self.assertEqual(calls, [False, True])
+        rendered = "\n".join(logs.output)
+        self.assertIn("initial disable failed", rendered)
+        self.assertIn("re-enable", rendered)
+
+    def test_reconnect_wan_raises_both_errors_when_recovery_fails(self) -> None:
+        calls: list[bool] = []
+
+        def fake_set(
+            opener: object, base: str, domain: str, enabled: bool
+        ) -> None:
+            calls.append(enabled)
+            if not enabled:
+                raise RuntimeError("initial disable failed")
+            raise RuntimeError("re-enable failed")
+
+        with mock.patch.object(router, "set_wan_enable", side_effect=fake_set), \
+                mock.patch.object(router, "login"), \
+                mock.patch.object(router.time, "sleep"), \
+                self.assertLogs(router.logger, level="ERROR"):
+            with self.assertRaises(RuntimeError) as raised:
+                router.reconnect_wan(
+                    object(),
+                    object(),
+                    "https://192.168.100.1",
+                    "admin",
+                    "pw",
+                    "WANPPPConnection.1",
+                )
+        message = str(raised.exception)
+        self.assertIn("initial disable failed", message)
+        self.assertIn("re-enable failed", message)
+        self.assertEqual(calls[0], False)
+        self.assertIn(True, calls)
+
+    def test_main_exits_zero_after_recovered_wan_disable_failure(self) -> None:
+        def fake_setting(values: dict[str, str], key: str, default: str | None = None):
+            return {"ROUTER_USER": "admin", "ROUTER_PASS": "pw"}.get(key, default)
+
+        calls: list[tuple[str, bool]] = []
+
+        def fake_set(
+            opener: object, base: str, domain: str, enabled: bool
+        ) -> None:
+            calls.append((domain, enabled))
+            if not enabled:
+                raise RuntimeError("initial disable failed")
+
+        opener = object()
+        with mock.patch.object(router, "load_env_file", return_value={}), \
+                mock.patch.object(router, "resolve_setting", side_effect=fake_setting), \
+                mock.patch.object(router, "setup_logging"), \
+                mock.patch.object(router, "acquire_lock", return_value=object()), \
+                mock.patch.object(router, "release_lock"), \
+                mock.patch.object(
+                    router,
+                    "get_public_ip",
+                    return_value=("203.0.113.55", "https://2ip.io/"),
+                ), \
+                mock.patch.object(router, "build_opener", return_value=(opener, object())), \
+                mock.patch.object(router, "login"), \
+                mock.patch.object(
+                    router, "verify_router_model", return_value={"model": "HG8145V5"}
+                ), \
+                mock.patch.object(
+                    router, "discover_pppoe_wan", return_value="WANPPPConnection.1"
+                ), \
+                mock.patch.object(router, "fetch_csrf_token", return_value="token"), \
+                mock.patch.object(router, "set_wan_enable", side_effect=fake_set), \
+                mock.patch.object(router, "logout"), \
+                mock.patch.object(router, "close_router_connections"), \
+                mock.patch.object(router.time, "sleep"), \
+                mock.patch.object(
+                    router.sys,
+                    "argv",
+                    ["WE_HG8145V5.py", "--mode", "wan", "--no-wait"],
+                ), \
+                mock.patch.object(router.sys.stdin, "isatty", return_value=False), \
+                self.assertLogs(router.logger, level="WARNING") as logs:
+            rc = router.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            calls,
+            [("WANPPPConnection.1", False), ("WANPPPConnection.1", True)],
+        )
+        rendered = "\n".join(logs.output)
+        self.assertIn("initial disable failed", rendered)
+        self.assertIn("re-enable", rendered)
 
 
 class KeepAliveHandlerTests(unittest.TestCase):
@@ -1885,6 +2271,23 @@ class DashboardFormattingTests(StateDirTestCase):
             out.getvalue(),
         )
 
+    def test_ip_history_sanitizes_stored_terminal_sequences(self) -> None:
+        write_private(
+            self.history,
+            f"2026-12-23 00:13:56  198.51.100.1 -> 203.0.113.55  "
+            f"({BAD_ROUTER_TEXT}, 17s)\n"
+            f"malformed {BAD_ROUTER_TEXT}\n",
+        )
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            router.show_ip_history(10, current_ip="203.0.113.55")
+        rendered = out.getvalue()
+        assert_no_terminal_controls(self, rendered)
+        self.assertNotIn("owned-title", rendered)
+        self.assertNotIn("evil.invalid", rendered)
+        self.assertIn("Málaga", rendered)
+        self.assertIn("测试", rendered)
+
     def test_home_header_is_one_line_model_ip_and_time_on_ip(self) -> None:
         now = time.time()
         changed_ts = time.strftime(
@@ -2079,6 +2482,40 @@ class WlanMacFilterTests(unittest.TestCase):
                 },
                 {
                     "domain": "InternetGatewayDevice.X_HW_Security.WLANMacFilter.2",
+                    "ssid": "SSID-1",
+                    "device_name": "Laptop",
+                    "mac": "24:95:2f:da:df:66",
+                },
+            ],
+        )
+
+    def test_parse_wlan_mac_filter_single_quoted_fixture(self) -> None:
+        html = (
+            "var enableFilter = '1';\n"
+            "var Mode = '1';\n"
+            "function stMacFilter(domain, SSIDName, DeviceName, MACAddress) {}\n"
+            "var MacFilterSrc = new Array(\n"
+            "new stMacFilter('InternetGatewayDevice.X_HW_Security.WLANMacFilter.3',"
+            "'SSID-5','Tablet\\'s \"Wi-Fi\"','7C:76:68:8E:8E:BC'),\n"
+            "new stMacFilter('InternetGatewayDevice.X_HW_Security.WLANMacFilter.4',"
+            "'SSID-1','Laptop','24:95:2F:DA:DF:66'),\n"
+            "new stMacFilter('Other.Domain.1','SSID-1','Ignored','AA:BB:CC:DD:EE:FF'),"
+            "null);\n"
+        )
+        parsed = router.parse_wlan_mac_filter(html)
+        self.assertTrue(parsed["enabled"])
+        self.assertEqual(parsed["policy"], "whitelist")
+        self.assertEqual(
+            parsed["rules"],
+            [
+                {
+                    "domain": "InternetGatewayDevice.X_HW_Security.WLANMacFilter.3",
+                    "ssid": "SSID-5",
+                    "device_name": "Tablet's \"Wi-Fi\"",
+                    "mac": "7c:76:68:8e:8e:bc",
+                },
+                {
+                    "domain": "InternetGatewayDevice.X_HW_Security.WLANMacFilter.4",
                     "ssid": "SSID-1",
                     "device_name": "Laptop",
                     "mac": "24:95:2f:da:df:66",
@@ -2305,6 +2742,234 @@ class WlanMacFilterTests(unittest.TestCase):
                 protected,
             )
         )
+
+    def test_structured_whitelist_guard_requires_active_interface_ssid_rule(self) -> None:
+        records = [
+            {
+                "interface": "wlan0",
+                "mac": self.ADMIN_MAC,
+                "ssid": "SSID-5",
+                "wireless": True,
+                "active": True,
+            }
+        ]
+        mismatched_ssid = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [{"mac": self.ADMIN_MAC, "ssid": "SSID-1"}],
+        }
+        problem = router.mac_filter_whitelist_problem(mismatched_ssid, records)
+        self.assertIn("Wi-Fi interface/SSID", problem)
+        self.assertIn("SSID-5", problem)
+
+        other_mac = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [{"mac": self.CLIENT_MAC, "ssid": "SSID-5"}],
+        }
+        problem = router.mac_filter_whitelist_problem(other_mac, records)
+        self.assertIn("Wi-Fi interface/SSID", problem)
+
+        matching = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [{"mac": self.ADMIN_MAC.upper(), "ssid": "5"}],
+        }
+        self.assertIsNone(router.mac_filter_whitelist_problem(matching, records))
+
+    def test_structured_whitelist_guard_requires_every_active_interface_and_ssid(self) -> None:
+        records = [
+            {
+                "interface": "wlan0",
+                "mac": self.ADMIN_MAC,
+                "ssid": "SSID-5",
+                "wireless": True,
+                "active": True,
+            },
+            {
+                "interface": "wlan1",
+                "mac": self.CLIENT_MAC,
+                "ssid": "SSID-2",
+                "wireless": True,
+                "active": True,
+            },
+        ]
+        partial = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [{"mac": self.ADMIN_MAC, "ssid": "SSID-5"}],
+        }
+        problem = router.mac_filter_whitelist_problem(partial, records)
+        self.assertIsNotNone(problem)
+        self.assertIn(self.CLIENT_MAC, problem)
+        self.assertIn("SSID-2", problem)
+
+        complete = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [
+                {"mac": self.ADMIN_MAC, "ssid": "SSID-5"},
+                {"mac": self.CLIENT_MAC, "ssid": "SSID-2"},
+            ],
+        }
+        self.assertIsNone(router.mac_filter_whitelist_problem(complete, records))
+
+        tuple_records = [("wlan0", self.ADMIN_MAC, "SSID-5")]
+        self.assertIsNone(
+            router.mac_filter_whitelist_problem(
+                {
+                    "enabled": False,
+                    "policy": "whitelist",
+                    "rules": [{"mac": self.ADMIN_MAC, "ssid": "SSID-5"}],
+                },
+                tuple_records,
+            )
+        )
+        self.assertIsNotNone(
+            router.mac_filter_whitelist_problem(
+                {
+                    "enabled": False,
+                    "policy": "whitelist",
+                    "rules": [{"mac": self.ADMIN_MAC, "ssid": "SSID-1"}],
+                },
+                tuple_records,
+            )
+        )
+
+    def test_structured_whitelist_guard_fails_closed_when_active_ssid_unknown(self) -> None:
+        records = [
+            {
+                "interface": "wlan0",
+                "mac": self.ADMIN_MAC,
+                "ssid": None,
+                "wireless": True,
+                "active": True,
+            }
+        ]
+        state = {
+            "enabled": False,
+            "policy": "whitelist",
+            "rules": [{"mac": self.ADMIN_MAC, "ssid": "SSID-5"}],
+        }
+        problem = router.mac_filter_whitelist_problem(state, records)
+        self.assertIsNotNone(problem)
+        self.assertIn("Cannot determine", problem)
+        self.assertIn("Wi-Fi interface/SSID", problem)
+
+        wired_only = [
+            {
+                "interface": "eno1",
+                "mac": self.ADMIN_MAC,
+                "ssid": None,
+                "wireless": False,
+                "active": True,
+            }
+        ]
+        problem = router.mac_filter_whitelist_problem(state, wired_only)
+        self.assertIsNotNone(problem)
+        self.assertIn("Cannot determine", problem)
+
+    def test_structured_whitelist_remove_guard_matches_interface_and_ssid(self) -> None:
+        records = [
+            {
+                "interface": "wlan0",
+                "mac": self.ADMIN_MAC,
+                "ssid": "SSID-5",
+                "wireless": True,
+                "active": True,
+            }
+        ]
+        admin_rule = {"mac": self.ADMIN_MAC, "ssid": "SSID-5"}
+        same_mac_other_ssid = {"mac": self.ADMIN_MAC, "ssid": "SSID-1"}
+        other_rule = {"mac": self.CLIENT_MAC, "ssid": "SSID-5"}
+        whitelist = {
+            "enabled": True,
+            "policy": "whitelist",
+            "rules": [admin_rule, same_mac_other_ssid, other_rule],
+        }
+        protected_problem = router.mac_filter_remove_problem(
+            whitelist, admin_rule, records
+        )
+        self.assertIn("whitelist rule for this computer", protected_problem)
+        self.assertIn("SSID-5", protected_problem)
+        self.assertIsNone(
+            router.mac_filter_remove_problem(whitelist, same_mac_other_ssid, records)
+        )
+        self.assertIsNone(
+            router.mac_filter_remove_problem(whitelist, other_rule, records)
+        )
+
+        unknown_ssid_records = [
+            {
+                "interface": "wlan0",
+                "mac": self.ADMIN_MAC,
+                "ssid": None,
+                "wireless": True,
+                "active": True,
+            }
+        ]
+        unknown_problem = router.mac_filter_remove_problem(
+            whitelist, admin_rule, unknown_ssid_records
+        )
+        self.assertIsNotNone(unknown_problem)
+        self.assertIn("Cannot determine", unknown_problem)
+
+    def test_local_host_interfaces_maps_report_ssid_and_wireless_state(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="router-sysfs-") as tmp:
+            sysfs = pathlib.Path(tmp) / "net"
+            wlan = sysfs / "wlan0"
+            wired = sysfs / "eno1"
+            wlan.mkdir(parents=True)
+            wired.mkdir(parents=True)
+            (wlan / "wireless").mkdir()
+            (wlan / "address").write_text(f"{self.ADMIN_MAC}\n", encoding="ascii")
+            (wlan / "operstate").write_text("up\n", encoding="ascii")
+            (wired / "address").write_text(f"{self.CLIENT_MAC}\n", encoding="ascii")
+            (wired / "operstate").write_text("up\n", encoding="ascii")
+            report = {
+                "devices": [
+                    {
+                        "mac": self.ADMIN_MAC,
+                        "connection": "WIFI",
+                        "interface": "SSID-5",
+                        "status": "online",
+                    }
+                ]
+            }
+            with mock.patch.object(router, "SYSFS_NET_PATH", sysfs):
+                records = router.local_host_interfaces(report)
+                self.assertEqual(router.local_host_macs(), {self.ADMIN_MAC, self.CLIENT_MAC})
+        by_interface = {record["interface"]: record for record in records}
+        self.assertEqual(by_interface["wlan0"]["mac"], self.ADMIN_MAC)
+        self.assertEqual(by_interface["wlan0"]["ssid"], "SSID-5")
+        self.assertTrue(by_interface["wlan0"]["wireless"])
+        self.assertTrue(by_interface["wlan0"]["active"])
+        self.assertIsNone(by_interface["eno1"]["ssid"])
+        self.assertFalse(by_interface["eno1"]["wireless"])
+
+    def test_add_rule_keeps_write_rule_name_separate_from_sanitized_display(self) -> None:
+        raw_name = "  \x1b[31mMy\nPhone\x1b[0m  "
+        self.assertEqual(
+            router.sanitize_rule_name(raw_name, "fallback"),
+            "[31mMy Phone[0m",
+        )
+        opener = RecordingOpener([FakeResponse(body="<html>ok</html>")])
+        with mock.patch.object(router, "fetch_csrf_token", return_value="tok123"), \
+                self.assertLogs(router.logger, level="INFO") as logs:
+            router.add_wlan_mac_rule(
+                opener,
+                "https://192.168.100.1",
+                self.CLIENT_MAC,
+                "5",
+                raw_name,
+            )
+        posted = urllib.parse.parse_qs(opener.requests[0].data.decode())
+        self.assertEqual(posted["x.DeviceName"], ["[31mMy Phone[0m"])
+        rendered_logs = "\n".join(logs.output)
+        assert_no_terminal_controls(self, rendered_logs)
+        self.assertIn("My Phone", rendered_logs)
+        self.assertNotIn("[31m", rendered_logs)
+        self.assertNotIn("[0m", rendered_logs)
 
     def test_add_rule_posts_expected_form(self) -> None:
         opener = RecordingOpener([FakeResponse(body="<html>ok</html>")])
@@ -2762,6 +3427,139 @@ class ManagementMenuTests(StateDirTestCase):
             opener, "https://192.168.100.1", enabled=True, policy="whitelist"
         )
         self.assertIn("policy set to whitelist", out.getvalue())
+
+    def test_management_screen_prompts_and_logs_sanitize_router_text(self) -> None:
+        report = self._report(
+            rules=[
+                self._rule(
+                    mac="aa:bb:cc:dd:ee:ff",
+                    ssid="SSID-5",
+                    name=BAD_ROUTER_TEXT,
+                )
+            ]
+        )
+        report["devices"] = [
+            {
+                "hostname": BAD_ROUTER_TEXT,
+                "ip": "192.168.100.7",
+                "mac": self.CLIENT_MAC,
+                "connection": "WIFI",
+                "interface": "SSID-5",
+                "status": "online",
+            }
+        ]
+        report["errors"] = [f"fetch warning: {BAD_ROUTER_TEXT}"]
+        for keys, expected_prompt in ((["2", "n", "0"], "Add block rule"), (["3", "n", "0"], "Remove rule")):
+            prompts: list[str] = []
+            answers = iter(keys)
+            out = io.StringIO()
+
+            def fake_read_key(prompt: str, *args: object, **kwargs: object) -> str:
+                prompts.append(prompt)
+                return next(answers)
+
+            with mock.patch.object(router, "read_key", side_effect=fake_read_key), \
+                    mock.patch.object(router, "read_line", return_value="1"), \
+                    mock.patch.object(router, "clear_screen"), \
+                    contextlib.redirect_stdout(out):
+                router.run_management_menu(
+                    "https://192.168.100.1",
+                    "admin",
+                    "pw",
+                    report_fetcher=mock.Mock(return_value=report),
+                    protected_macs={self.ADMIN_MAC},
+                )
+            rendered = out.getvalue()
+            rendered_prompts = "\n".join(prompts)
+            assert_no_terminal_controls(self, rendered)
+            assert_no_terminal_controls(self, rendered_prompts)
+            for text in (rendered, rendered_prompts):
+                self.assertNotIn("owned-title", text)
+                self.assertNotIn("evil.invalid", text)
+                self.assertIn("Málaga", text)
+                self.assertIn("测试", text)
+            self.assertTrue(any(expected_prompt in prompt for prompt in prompts))
+
+        bad = BAD_ROUTER_TEXT
+        out = io.StringIO()
+        with mock.patch.object(router, "clear_screen"), \
+                self.assertLogs(router.logger, level="ERROR") as logs, \
+                contextlib.redirect_stdout(out):
+            router.run_management_menu(
+                "https://192.168.100.1",
+                "admin",
+                "pw",
+                report_fetcher=mock.Mock(side_effect=RuntimeError(bad)),
+                protected_macs={self.ADMIN_MAC},
+            )
+        rendered_logs = "\n".join(logs.output)
+        assert_no_terminal_controls(self, out.getvalue())
+        assert_no_terminal_controls(self, rendered_logs)
+        self.assertIn("Málaga", out.getvalue())
+        self.assertIn("Málaga", rendered_logs)
+        self.assertNotIn("owned-title", rendered_logs)
+        self.assertNotIn("evil.invalid", rendered_logs)
+
+        report = self._report()
+        out = io.StringIO()
+        with mock.patch.object(router, "read_key", side_effect=["2", "y", "0"]), \
+                mock.patch.object(router, "read_line", return_value="1"), \
+                mock.patch.object(router, "clear_screen"), \
+                mock.patch.object(router, "apply_router_change", side_effect=RuntimeError(bad)), \
+                self.assertLogs(router.logger, level="ERROR") as logs, \
+                contextlib.redirect_stdout(out):
+            router.run_management_menu(
+                "https://192.168.100.1",
+                "admin",
+                "pw",
+                report_fetcher=mock.Mock(return_value=report),
+                protected_macs={self.ADMIN_MAC},
+            )
+        rendered_logs = "\n".join(logs.output)
+        assert_no_terminal_controls(self, out.getvalue())
+        assert_no_terminal_controls(self, rendered_logs)
+        self.assertIn("Málaga", out.getvalue())
+        self.assertIn("Málaga", rendered_logs)
+        self.assertNotIn("owned-title", rendered_logs)
+        self.assertNotIn("evil.invalid", rendered_logs)
+
+    def test_management_default_uses_report_ssid_association(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="router-sysfs-") as tmp:
+            sysfs = pathlib.Path(tmp) / "net"
+            wlan = sysfs / "wlan0"
+            wlan.mkdir(parents=True)
+            (wlan / "wireless").mkdir()
+            (wlan / "address").write_text(f"{self.ADMIN_MAC}\n", encoding="ascii")
+            (wlan / "operstate").write_text("up\n", encoding="ascii")
+            report = self._report(
+                enabled=False,
+                policy="whitelist",
+                rules=[self._rule(mac=self.ADMIN_MAC, ssid="SSID-1", name="Desktop")],
+            )
+            report["devices"] = [
+                {
+                    "hostname": "Desktop",
+                    "mac": self.ADMIN_MAC,
+                    "connection": "WIFI",
+                    "interface": "SSID-5",
+                    "status": "online",
+                }
+            ]
+            out = io.StringIO()
+            with mock.patch.object(router, "SYSFS_NET_PATH", sysfs), \
+                    mock.patch.object(router, "read_key", side_effect=["4", "0"]), \
+                    mock.patch.object(router, "clear_screen"), \
+                    mock.patch.object(router, "set_wlan_mac_filter_state") as set_mock, \
+                    contextlib.redirect_stdout(out):
+                router.run_management_menu(
+                    "https://192.168.100.1",
+                    "admin",
+                    "pw",
+                    report_fetcher=mock.Mock(return_value=report),
+                )
+        set_mock.assert_not_called()
+        self.assertIn("Wi-Fi interface/SSID", out.getvalue())
+        self.assertIn("SSID-5", out.getvalue())
 
     def test_add_rule_by_mac_validates_and_confirms(self) -> None:
         initial = self._report()

@@ -4,7 +4,8 @@ Effective shortcuts for the **Fedora 45 GNOME Shell 51.2** workstation setup in
 this repo. These are GNOME session shortcuts configured by
 [`scripts/fedora/09-gnome-appearance.sh`](../scripts/fedora/09-gnome-appearance.sh)
 and [`scripts/fedora/11-clipboard.sh`](../scripts/fedora/11-clipboard.sh), plus
-stock GNOME/Fedora bindings and installed extensions.
+repo-managed custom/run-or-raise shortcuts, stock GNOME/Fedora bindings and
+installed extensions.
 
 - **(custom)** marks a binding that differs from stock GNOME/Fedora defaults.
 - **(Dash to Dock)** and **(GPaste)** mark extension/daemon bindings.
@@ -13,6 +14,58 @@ stock GNOME/Fedora bindings and installed extensions.
   [`hyprland-dms-guide.md`](hyprland-dms-guide.md). Terminal-specific shortcuts
   and the kitty opacity caveat are in
   [`kitty-shortcuts.md`](kitty-shortcuts.md).
+
+## Repo-managed custom shortcuts
+
+[`09-gnome-appearance.sh`](../scripts/fedora/09-gnome-appearance.sh) creates
+these custom shortcuts through GSettings
+(`org.gnome.settings-daemon.plugins.media-keys.custom-keybinding`). Each entry
+has a stable path under
+`/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_<id>/`
+and is merged into `custom-keybindings`; existing user-defined shortcuts are
+preserved.
+
+| Shortcut | Action | Command |
+|---|---|---|
+| `Super+Return` | Open Kitty terminal | `~/.local/kitty.app/bin/kitty` |
+| `Super+Alt+T` | Open terminal in the offensive-box-setup repo | `~/.local/kitty.app/bin/kitty --directory ~/Projects/offensive-box-setup` |
+
+Commands use absolute paths on purpose: GNOME custom shortcuts run with the
+session `PATH` (`/usr/local/bin:/usr/bin`), so `~/.local/bin/kitty` and
+interactive zsh aliases are not available to them. The selected chords are free
+of the stock GNOME, Dash to Dock, GPaste, and run-or-raise bindings below; do
+not reuse `Super+V`, `Super+M`, `Super+Q`, `Super+1`…`0`, or window/workspace
+arrows.
+
+### Focus-or-launch shortcuts (`run-or-raise`)
+
+On Wayland, GNOME custom shortcuts only run a command: launching `firefox`,
+`code`, or a Flatpak app opens a new window instead of switching to the
+existing one, and `wmctrl`/`xdotool` cannot focus native Wayland windows. Stage
+09 therefore installs the pinned
+[`run-or-raise`](https://extensions.gnome.org/extension/1336/run-or-raise/) v49
+GNOME Shell extension (`run-or-raise@edvard.cz`), enables it, and writes a
+managed block to `~/.config/run-or-raise/shortcuts.conf` while preserving other
+user entries.
+
+| Shortcut | App | Command | Matched `wm_class` |
+|---|---|---|---|
+| `Super+B` | Burp Suite | `~/.local/opt/burpsuite/BurpSuite` | `install4j-burp-StartBurp` |
+| `Super+Shift+T` | T3 Code | `~/.local/bin/t3code-desktop` | `com.t3tools.T3Code` |
+| `Super+Shift+A` | Antigravity App | `~/.local/opt/antigravity/antigravity-app` | `antigravity-app` |
+| `Super+Shift+I` | Antigravity IDE | `/opt/antigravity-ide/antigravity-ide` | `Antigravity` |
+
+Each shortcut focuses/cycles an existing matching window or launches the command
+if the app is not running. These cover the pinned apps outside the dock's first
+ten `Super+1`…`0` slots, independent of dock order. The generated config uses
+absolute paths because the extension launches commands without an interactive
+shell. These chords avoid the stock GNOME, GPaste, Dash to Dock, and
+repo-managed custom-shortcut bindings.
+
+> **First-time install:** after `run-or-raise` is first installed/enabled, log
+> out and back in so GNOME Shell loads it. Later edits to `shortcuts.conf` take
+> effect after disabling and re-enabling `run-or-raise@edvard.cz` (or logging
+> out/in).
 
 ## Setup-specific and extension shortcuts
 
@@ -220,6 +273,62 @@ gsettings reset org.gnome.GPaste show-history
 # Reset the notification list to stock (restores <Super>v too; conflicts with GPaste)
 gsettings reset org.gnome.shell.keybindings toggle-message-tray
 
+# Inspect repo-managed custom shortcuts
+gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
+gsettings get "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_terminal/" name
+gsettings get "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_terminal/" binding
+gsettings get "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_terminal/" command
+
+# Reset the two repo-managed shortcut definitions (leaves their paths
+# listed until the custom-keybindings registration is cleaned below)
+for id in terminal project_terminal; do
+  schema="org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_${id}/"
+  gsettings reset "$schema" name
+  gsettings reset "$schema" command
+  gsettings reset "$schema" binding
+done
+
+# Unregister only the two repo-managed paths; other custom shortcuts are kept
+python3 - <<'PY'
+import ast, subprocess
+schema = "org.gnome.settings-daemon.plugins.media-keys"
+raw = subprocess.check_output(["gsettings", "get", schema, "custom-keybindings"], text=True).strip()
+if raw.startswith("@") and " " in raw:
+    raw = raw.split(None, 1)[1]
+paths = ast.literal_eval(raw) if raw else []
+prefix = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_"
+kept = [p for p in paths if not p.startswith(prefix)]
+value = "[" + ", ".join(repr(p) for p in kept) + "]"
+subprocess.check_call(["gsettings", "set", schema, "custom-keybindings", value])
+PY
+
+# Inspect run-or-raise extension and managed focus shortcuts
+gnome-extensions info run-or-raise@edvard.cz
+gsettings get org.gnome.shell enabled-extensions
+cat ~/.config/run-or-raise/shortcuts.conf
+
+# Remove only the repo-managed run-or-raise block (keeps user lines)
+python3 - <<'PY'
+from pathlib import Path
+path = Path.home() / ".config/run-or-raise/shortcuts.conf"
+if path.exists():
+    begin = "# >>> offensive-box-setup run-or-raise >>>"
+    end = "# <<< offensive-box-setup run-or-raise <<<"
+    kept, in_block = [], False
+    for line in path.read_text().splitlines():
+        if line == begin:
+            in_block = True
+        elif line == end:
+            in_block = False
+        elif not in_block:
+            kept.append(line)
+    path.write_text("\n".join(kept) + ("\n" if kept else ""))
+PY
+
+# Disable or uninstall run-or-raise entirely (removes its focus shortcuts)
+gnome-extensions disable run-or-raise@edvard.cz
+# rm -rf ~/.local/share/gnome-shell/extensions/run-or-raise@edvard.cz
+
 # Inspect or change Dash to Dock hotkeys/overlay
 gsettings get org.gnome.shell.extensions.dash-to-dock hot-keys
 gsettings get org.gnome.shell.extensions.dash-to-dock shortcut
@@ -239,32 +348,64 @@ Resetting `toggle-message-tray` restores GNOME's schema default
 GPaste. If you remap shortcuts and want the installer to reproduce them, update
 `scripts/fedora/11-clipboard.sh` (and its checks in
 `scripts/fedora/99-verify.sh`) for GNOME clipboard/notification bindings, or
-`scripts/fedora/09-gnome-appearance.sh` for Dash to Dock/extension settings.
+`scripts/fedora/09-gnome-appearance.sh` for Dash to Dock/extension settings,
+the repo-managed custom shortcuts, and the `run-or-raise` managed block. Edit or
+remove individual profile shortcuts in **Settings → Keyboard → Custom
+Shortcuts** or edit non-managed lines in `shortcuts.conf`; re-running Stage 09
+restores the two repo-managed custom entries and refreshes the `run-or-raise`
+block while leaving unrelated custom entries and user `shortcuts.conf` lines
+intact.
 
-After enabling GPaste or GNOME extensions for the first time, log out and back
-in so the shell loads them. The workstation also enables other shell extensions
-for UI customization (Just Perfection, Quick Settings Audio Panel, Bluetooth
-Quick Connect, Tailscale, Hide Power Mode, etc.); this guide documents the stock
-GNOME, Dash to Dock, and GPaste shortcuts.
+After enabling GPaste or GNOME extensions for the first time (including
+`run-or-raise`), log out and back in so the shell loads them. The workstation
+also enables other shell extensions for UI customization (Just Perfection,
+Quick Settings Audio Panel, Bluetooth Quick Connect, Tailscale, Hide Power Mode,
+etc.); this guide documents stock GNOME, Dash to Dock, GPaste, the repo-managed
+custom shortcuts, and the `run-or-raise` focus shortcuts.
 
 ## Verification
 
 ```bash
 gsettings get org.gnome.GPaste show-history
 gsettings get org.gnome.shell.keybindings toggle-message-tray
+gsettings get org.gnome.settings-daemon.plugins.media-keys custom-keybindings
+gsettings get "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding:/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/offensive_box_setup_terminal/" binding
 gsettings get org.gnome.shell.extensions.dash-to-dock hot-keys
 gsettings get org.gnome.shell.extensions.dash-to-dock shortcut
 gsettings get org.gnome.shell.extensions.dash-to-dock shortcut-text
 gnome-extensions info GPaste@gnome-shell-extensions.gnome.org
 gnome-extensions info dash-to-dock@micxgx.gmail.com
+gnome-extensions info run-or-raise@edvard.cz
+cat ~/.config/run-or-raise/shortcuts.conf
 gpaste-client history
 sudo ./scripts/fedora/99-verify.sh
 ```
 
 `99-verify.sh` checks that GPaste is installed/enabled, `show-history` is
-`'<Super>v'`, and `toggle-message-tray` is `['<Super>m']`. The GPaste daemon
-check is marked a soft check with a re-login hint if the extension/daemon has
-not started yet.
+`'<Super>v'`, and `toggle-message-tray` is `['<Super>m']`. It also soft-checks
+the two repo-managed custom shortcuts, their registration, and that their
+chords do not conflict with reserved GNOME/GPaste/Dash-to-Dock keys or other
+custom shortcuts. For focus-or-launch behavior it soft-checks that
+`run-or-raise` is installed and enabled, that its expected shortcut entries are
+configured, and that its chords avoid reserved keys and other custom
+shortcuts. The GPaste daemon check is marked a soft check with a re-login hint
+if the extension/daemon has not started yet.
+
+## Related shell aliases (zsh)
+
+Interactive zsh aliases live in [`dotfiles/zshrc`](../dotfiles/zshrc) and are
+installed to `~/.zshrc` by [`10-zsh.sh`](../scripts/fedora/10-zsh.sh). They are
+terminal-only and are **not** usable in GNOME custom shortcuts.
+
+- General: `vim` → `nvim` (when installed), `c` (clear), `r` (reset), `..`, `cls`, `genpass`
+  (openssl random password; intentionally not named `pass` to avoid shadowing password-store), `prime` (NVIDIA PRIME offload function)
+- `eza`: `l`, `ls`, `ll`, `la`, `ld`, `lt` (only when `eza` is installed)
+- `bat`: `cat` (when `bat` is installed)
+- `dnf`: `i` (install), `un` (remove), `u` (upgrade), `pl` (list installed), `s` (search), `si` (info), `cl` (autoremove + clean)
+- Repo: `router` / `rotate-ip` run the `WE_HG8145V5.py` helper (override with `ROUTER_HELPER`)
+
+Never bind `un`, `u`, or `cl` to global GNOME shortcuts: they are interactive
+package-management aliases and GNOME executes shortcut commands directly.
 
 See also: [Documentation index](README.md) ·
 [Repository README](../README.md) ·

@@ -669,5 +669,5 @@ run_cmd_interactive() {
         printf '\n%s%s Failed with exit code %d. Read the messages above, fix the issue, then try again.%s\n' \
             "$C_RED" "$UI_FAIL_GLYPH" "$rc" "$C_RESET" >&2
     fi
-    return 0
+    return "$rc"
 }
